@@ -103,9 +103,27 @@ EMBEDDED_QUEST_SCRIPT = r"""
         let GuildChannelStore = findExport(x => x?.__proto__?.getSFWDefaultChannel || x?.getAllGuilds);
         let FluxDispatcher = findExport(x => x?.__proto__?.flushWaitQueue && x?.dispatch && x?.subscribe);
 
-        // Locate Discord's exact REST API client (Bo or matching HTTP client with get/post/patch/put/del)
-        let api = modules.find(x => x?.exports?.Bo?.get)?.exports?.Bo
-            ?? findExport(x => typeof x?.get === "function" && typeof x?.post === "function" && typeof x?.patch === "function" && typeof x?.del === "function" && x.get.length >= 1);
+        // Find the module that exports getAPIBaseURL alongside the REST client (get, post, put, patch, del)
+        let api = null;
+        for (const m of modules) {
+            if (!m || !m.exports) continue;
+            const vals = Object.values(m.exports);
+            const hasBaseUrlFn = vals.some(v => typeof v === "function" && v.name === "getAPIBaseURL") ||
+                                 Object.keys(m.exports).some(k => {
+                                     try { return String(m.exports[k]).includes("/api/v"); } catch (_) { return false; }
+                                 });
+            if (hasBaseUrlFn) {
+                const client = vals.find(v => v && typeof v === "object" && typeof v.get === "function" && typeof v.post === "function" && typeof v.del === "function");
+                if (client) {
+                    api = client;
+                    break;
+                }
+            }
+        }
+        if (!api) {
+            api = modules.find(x => x?.exports?.Bo?.get && x?.exports?.Bo?.post)?.exports?.Bo
+                ?? findExport(x => typeof x === "object" && typeof x?.get === "function" && typeof x?.post === "function" && typeof x?.patch === "function" && typeof x?.put === "function" && typeof x?.del === "function");
+        }
 
         if (!QuestsStore || !FluxDispatcher || !api) {
             window.__questRunnerActive = false;
@@ -435,7 +453,6 @@ EMBEDDED_QUEST_SCRIPT = r"""
 
 
 def get_running_process_path(exe_name: str):
-    """Queries Windows for the exact full path of a currently running Discord process."""
     try:
         ps_cmd = (
             f"Get-Process -Name '{os.path.splitext(exe_name)[0]}' -ErrorAction SilentlyContinue "
@@ -455,7 +472,6 @@ def get_running_process_path(exe_name: str):
 
 
 def get_registry_install_dir(reg_key: str):
-    """Reads Discord install directory from HKCU uninstall registry if installed in a custom location."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_key) as key:
             val, _ = winreg.QueryValueEx(key, "InstallLocation")
@@ -479,7 +495,6 @@ def find_latest_discord_exe(base_dir: str, exe_name: str):
 
 
 def detect_discord_install():
-    """Finds the active or installed Discord variant and its exact executable path across any drive."""
     for v in DISCORD_VARIANTS:
         if is_process_running(v["exe"]):
             running_path = get_running_process_path(v["exe"])
@@ -544,10 +559,6 @@ def is_any_discord_running() -> bool:
 
 
 def find_ready_discord_ws_url():
-    """
-    Scans candidate CDP ports and returns the WebSocket debugger URL ONLY when
-    the main Discord app page (discord.com) is loaded — ignoring the updater splash window.
-    """
     global ACTIVE_DEBUG_PORT
     ports_to_check = [ACTIVE_DEBUG_PORT] + [p for p in CANDIDATE_PORTS if p != ACTIVE_DEBUG_PORT]
     for port in ports_to_check:
