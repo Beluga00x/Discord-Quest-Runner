@@ -75,59 +75,21 @@ EMBEDDED_QUEST_SCRIPT = r"""
         };
 
         delete window.$;
-        if (typeof webpackChunkdiscord_app === "undefined") {
-            window.__questRunnerActive = false;
-            sendUI("ERROR", "Load Error", 0, 0, 0, "Discord app modules not ready yet. Wait 5 seconds and try again.");
-            return;
-        }
-
         let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
         webpackChunkdiscord_app.pop();
-        const modules = Object.values(wpRequire.c);
 
-        const findExport = (predicate) => {
-            for (const m of modules) {
-                if (!m || !m.exports) continue;
-                for (const key of Object.keys(m.exports)) {
-                    const val = m.exports[key];
-                    if (val && predicate(val)) return val;
-                }
-            }
-            return null;
-        };
-
-        let ApplicationStreamingStore = findExport(x => x?.__proto__?.getStreamerActiveStreamMetadata);
-        let RunningGameStore = findExport(x => x?.getRunningGames && x?.getGameForPID);
-        let QuestsStore = findExport(x => x?.__proto__?.getQuest && x?.quests);
-        let ChannelStore = findExport(x => x?.__proto__?.getAllThreadsForParent || x?.getSortedPrivateChannels);
-        let GuildChannelStore = findExport(x => x?.__proto__?.getSFWDefaultChannel || x?.getAllGuilds);
-        let FluxDispatcher = findExport(x => x?.__proto__?.flushWaitQueue && x?.dispatch && x?.subscribe);
-
-        // Find the module that exports getAPIBaseURL alongside the REST client (get, post, put, patch, del)
-        let api = null;
-        for (const m of modules) {
-            if (!m || !m.exports) continue;
-            const vals = Object.values(m.exports);
-            const hasBaseUrlFn = vals.some(v => typeof v === "function" && v.name === "getAPIBaseURL") ||
-                                 Object.keys(m.exports).some(k => {
-                                     try { return String(m.exports[k]).includes("/api/v"); } catch (_) { return false; }
-                                 });
-            if (hasBaseUrlFn) {
-                const client = vals.find(v => v && typeof v === "object" && typeof v.get === "function" && typeof v.post === "function" && typeof v.del === "function");
-                if (client) {
-                    api = client;
-                    break;
-                }
-            }
-        }
-        if (!api) {
-            api = modules.find(x => x?.exports?.Bo?.get && x?.exports?.Bo?.post)?.exports?.Bo
-                ?? findExport(x => typeof x === "object" && typeof x?.get === "function" && typeof x?.post === "function" && typeof x?.patch === "function" && typeof x?.put === "function" && typeof x?.del === "function");
-        }
+        // Exact module lookups from your working script
+        let ApplicationStreamingStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getStreamerActiveStreamMetadata)?.exports?.A;
+        let RunningGameStore = Object.values(wpRequire.c).find(x => x?.exports?.Ay?.getRunningGames)?.exports?.Ay;
+        let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
+        let ChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getAllThreadsForParent)?.exports?.A;
+        let GuildChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getSFWDefaultChannel)?.exports?.A;
+        let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
+        let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
 
         if (!QuestsStore || !FluxDispatcher || !api) {
             window.__questRunnerActive = false;
-            sendUI("ERROR", "Module Error", 0, 0, 0, "Could not locate Discord internal stores. Restart Discord and retry.");
+            sendUI("ERROR", "Module Error", 0, 0, 0, "Discord modules not ready yet. Wait a few seconds and try again.");
             return;
         }
 
@@ -222,11 +184,11 @@ EMBEDDED_QUEST_SCRIPT = r"""
                 };
                 fn();
             } else if (taskName === "PLAY_ON_DESKTOP") {
-                if (!isApp || !RunningGameStore) {
+                if (!isApp) {
                     reportUI("ERROR", questName, 0, "Requires Discord Desktop App.");
                     doJob();
                 } else {
-                    Promise.resolve(api.get({ url: `/applications/public?application_ids=${applicationId}` })).then(res => {
+                    api.get({ url: `/applications/public?application_ids=${applicationId}` }).then(res => {
                         if (window.__questRunnerCancelled) return;
 
                         const appData = res.body[0];
@@ -326,7 +288,7 @@ EMBEDDED_QUEST_SCRIPT = r"""
                     });
                 }
             } else if (taskName === "STREAM_ON_DESKTOP") {
-                if (!isApp || !ApplicationStreamingStore) {
+                if (!isApp) {
                     reportUI("ERROR", questName, 0, "Requires Discord Desktop App.");
                     doJob();
                 } else {
@@ -405,8 +367,8 @@ EMBEDDED_QUEST_SCRIPT = r"""
                     }, 1000);
                 }
             } else if (taskName === "PLAY_ACTIVITY") {
-                const channelId = ChannelStore?.getSortedPrivateChannels?.()[0]?.id ??
-                    Object.values(GuildChannelStore?.getAllGuilds?.() || {}).find(x => x != null && x.VOCAL?.length > 0)?.VOCAL?.[0]?.channel?.id;
+                const channelId = ChannelStore.getSortedPrivateChannels()[0]?.id ??
+                    Object.values(GuildChannelStore.getAllGuilds()).find(x => x != null && x.VOCAL.length > 0).VOCAL[0].channel.id;
                 const streamKey = `call:${channelId}:1`;
 
                 let fn = async () => {
