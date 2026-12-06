@@ -477,12 +477,10 @@ def find_latest_discord_exe(base_dir: str, exe_name: str):
 
 def detect_discord_install():
     """Finds the active or installed Discord variant and its exact executable path across any drive."""
-    # 1. Check currently running processes first
     for v in DISCORD_VARIANTS:
         if is_process_running(v["exe"]):
             running_path = get_running_process_path(v["exe"])
             if running_path:
-                # Ensure we point to the newest app-* folder inside the same parent directory
                 parent_dir = os.path.dirname(os.path.dirname(running_path))
                 latest = find_latest_discord_exe(parent_dir, v["exe"])
                 return v, (latest or running_path)
@@ -491,7 +489,6 @@ def detect_discord_install():
             if exe_path:
                 return v, exe_path
 
-    # 2. Check standard LocalAppData and Registry paths
     for v in DISCORD_VARIANTS:
         exe_path = find_latest_discord_exe(v["base_dir"], v["exe"])
         if exe_path:
@@ -600,8 +597,34 @@ def send_stop_signal_to_discord():
         pass
 
 
+def launch_detached_process(cmd: list, cwd: str = None):
+    """
+    Launches a completely detached Windows process with closed handles so the child
+    does not inherit Python's parent job/pipes or block while the GUI remains open.
+    """
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+    env = os.environ.copy()
+    # Prevent PyInstaller bootloader env vars (_MEIPASS2 / TCL_LIBRARY) from leaking into Electron
+    for var in ["_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"]:
+        env.pop(var, None)
+
+    subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+    )
+
+
 def restart_discord_with_debug():
-    """Terminates all Discord processes completely and launches Discord directly with debug flags."""
+    """Terminates all Discord processes completely and launches Discord detached with debug flags."""
     global ACTIVE_DEBUG_PORT
     variant, direct_exe = detect_discord_install()
     ensure_devtools_setting(variant["settings"])
@@ -614,14 +637,12 @@ def restart_discord_with_debug():
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-    # Wait up to 10 seconds until every Discord process has exited completely
     for _ in range(20):
         if not is_any_discord_running():
             break
         time.sleep(0.5)
-    time.sleep(1.2)
+    time.sleep(1.5)
 
-    # Remove stale lockfile if present so single-instance mutex doesn't block flags
     lockfile = os.path.join(os.path.dirname(variant["settings"]), "lockfile")
     if os.path.exists(lockfile):
         try:
@@ -633,14 +654,13 @@ def restart_discord_with_debug():
     ACTIVE_DEBUG_PORT = port
 
     if direct_exe and os.path.exists(direct_exe):
-        subprocess.Popen(
+        launch_detached_process(
             [
                 direct_exe,
                 f"--remote-debugging-port={port}",
                 "--remote-allow-origins=*",
             ],
             cwd=os.path.dirname(direct_exe),
-            creationflags=subprocess.CREATE_NO_WINDOW,
         )
     else:
         updater = os.path.join(variant["base_dir"], "Update.exe")
@@ -648,14 +668,14 @@ def restart_discord_with_debug():
             raise FileNotFoundError(
                 "Discord installation could not be found on this PC. Please open Discord manually first and try again."
             )
-        subprocess.Popen(
+        launch_detached_process(
             [
                 updater,
                 "--processStart",
                 variant["exe"],
                 f"--process-start-args=--remote-debugging-port={port} --remote-allow-origins=*",
             ],
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            cwd=variant["base_dir"],
         )
 
 
@@ -812,13 +832,15 @@ class QuestRunnerApp(tk.Tk):
         def worker():
             try:
                 restart_discord_with_debug()
+                # Let Discord's updater splash finish before probing CDP ports
+                time.sleep(4)
+
                 ws_url = None
-                # Wait up to 45 seconds for Discord splash + main app page to load
                 for i in range(45):
                     ws_url = find_ready_discord_ws_url()
                     if ws_url:
                         break
-                    if i == 10:
+                    if i == 8:
                         self.after(
                             0,
                             lambda: self.detail_var.set("Waiting for Discord main window to load..."),
@@ -826,7 +848,6 @@ class QuestRunnerApp(tk.Tk):
                     time.sleep(1)
 
                 if ws_url:
-                    # Give React/Webpack 2 extra seconds to finish initializing after page URL appears
                     time.sleep(2)
                     self.is_restarting = False
                     if auto_start_after:
@@ -889,7 +910,6 @@ class QuestRunnerApp(tk.Tk):
         if self.is_running or self.is_restarting:
             return
 
-        # If Discord is not ready with debug port, restart it and auto-start quests immediately once loaded
         if not find_ready_discord_ws_url():
             self._restart_discord_async(auto_start_after=True)
             return
