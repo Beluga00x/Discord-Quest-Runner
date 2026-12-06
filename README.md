@@ -31,11 +31,3 @@ A lightweight Windows desktop utility that automatically detects and completes a
 - **Clean Auto-Stop on Exit:** Closing the application automatically stops all active timers and restores Discord's game/stream status.
 
 ---
-
-## Build from Source
-
-If you prefer running or building from the Python source code:
-
-```bash
-pip install websocket-client pyinstaller
-pyinstaller --noconsole --onefile --name "DiscordQuestRunner" quest_runner.py
