@@ -102,7 +102,10 @@ EMBEDDED_QUEST_SCRIPT = r"""
         let ChannelStore = findExport(x => x?.__proto__?.getAllThreadsForParent || x?.getSortedPrivateChannels);
         let GuildChannelStore = findExport(x => x?.__proto__?.getSFWDefaultChannel || x?.getAllGuilds);
         let FluxDispatcher = findExport(x => x?.__proto__?.flushWaitQueue && x?.dispatch && x?.subscribe);
-        let api = findExport(x => x?.get && x?.post && x?.put && x?.del);
+
+        // Locate Discord's exact REST API client (Bo or matching HTTP client with get/post/patch/put/del)
+        let api = modules.find(x => x?.exports?.Bo?.get)?.exports?.Bo
+            ?? findExport(x => typeof x?.get === "function" && typeof x?.post === "function" && typeof x?.patch === "function" && typeof x?.del === "function" && x.get.length >= 1);
 
         if (!QuestsStore || !FluxDispatcher || !api) {
             window.__questRunnerActive = false;
@@ -205,7 +208,7 @@ EMBEDDED_QUEST_SCRIPT = r"""
                     reportUI("ERROR", questName, 0, "Requires Discord Desktop App.");
                     doJob();
                 } else {
-                    api.get({ url: `/applications/public?application_ids=${applicationId}` }).then(res => {
+                    Promise.resolve(api.get({ url: `/applications/public?application_ids=${applicationId}` })).then(res => {
                         if (window.__questRunnerCancelled) return;
 
                         const appData = res.body[0];
@@ -598,16 +601,11 @@ def send_stop_signal_to_discord():
 
 
 def launch_detached_process(cmd: list, cwd: str = None):
-    """
-    Launches a completely detached Windows process with closed handles so the child
-    does not inherit Python's parent job/pipes or block while the GUI remains open.
-    """
     DETACHED_PROCESS = 0x00000008
     CREATE_NEW_PROCESS_GROUP = 0x00000200
     CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
     env = os.environ.copy()
-    # Prevent PyInstaller bootloader env vars (_MEIPASS2 / TCL_LIBRARY) from leaking into Electron
     for var in ["_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"]:
         env.pop(var, None)
 
@@ -624,7 +622,6 @@ def launch_detached_process(cmd: list, cwd: str = None):
 
 
 def restart_discord_with_debug():
-    """Terminates all Discord processes completely and launches Discord detached with debug flags."""
     global ACTIVE_DEBUG_PORT
     variant, direct_exe = detect_discord_install()
     ensure_devtools_setting(variant["settings"])
@@ -832,7 +829,6 @@ class QuestRunnerApp(tk.Tk):
         def worker():
             try:
                 restart_discord_with_debug()
-                # Let Discord's updater splash finish before probing CDP ports
                 time.sleep(4)
 
                 ws_url = None
