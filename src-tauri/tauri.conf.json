@@ -1,0 +1,28 @@
+﻿{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DiscordQuestRunner",
+  "version": "2.0.0",
+  "identifier": "com.beluga.discordquestrunner",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Discord Quest Auto Runner",
+        "width": 460,
+        "height": 395,
+        "resizable": false,
+        "backgroundColor": "#111214"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}

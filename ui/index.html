@@ -1,0 +1,66 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Discord Quest Auto Runner</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-container">
+    <header class="header">
+      <div class="brand">
+        <div class="logo-badge">
+          <svg viewBox="0 0 64 64" width="36" height="36" xmlns="http://www.w3.org/2000/svg">
+            <polygon points="12,30 15,9 28,21" fill="#ffffff" />
+            <polygon points="52,30 49,9 36,21" fill="#ffffff" />
+            <polygon points="15,27 17,14 25,21" fill="#ffa8c6" />
+            <polygon points="49,27 47,14 39,21" fill="#ffa8c6" />
+            <ellipse cx="32" cy="37" rx="20" ry="16" fill="#ffffff" />
+            <ellipse cx="18.5" cy="40.5" rx="3.2" ry="1.8" fill="#ffb3cc" />
+            <ellipse cx="45.5" cy="40.5" rx="3.2" ry="1.8" fill="#ffb3cc" />
+            <circle cx="24" cy="35" r="3.2" fill="#1e1f22" />
+            <circle cx="40" cy="35" r="3.2" fill="#1e1f22" />
+            <circle cx="23" cy="34" r="1.1" fill="#ffffff" />
+            <circle cx="39" cy="34" r="1.1" fill="#ffffff" />
+            <polygon points="30,39 34,39 32,41.5" fill="#ff8fb3" />
+            <path d="M27.5 42 Q29.8 45 32 42 Q34.2 45 36.5 42" stroke="#1e1f22" stroke-width="1.8" fill="none" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Discord Quest Runner</h1>
+          <p>Lightweight Native Quest Automator</p>
+        </div>
+      </div>
+      <span id="status-badge" class="badge idle">IDLE</span>
+    </header>
+
+    <main class="card">
+      <div class="card-top">
+        <span class="label">ACTIVE QUEST</span>
+        <span id="quest-counter" class="counter">Completed: 0 / 0</span>
+      </div>
+
+      <h2 id="quest-name" class="quest-title">Waiting to start...</h2>
+
+      <div class="progress-wrapper">
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill" style="width: 0%;"></div>
+          <span id="progress-text" class="progress-text">0.0%</span>
+        </div>
+      </div>
+
+      <p id="detail-text" class="detail-text">
+        Accept your quests in Discord first, then click START below.
+      </p>
+    </main>
+
+    <footer class="actions">
+      <button id="start-btn" class="btn btn-primary">START QUEST RUNNER</button>
+      <button id="stop-btn" class="btn btn-danger" disabled>STOP</button>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
