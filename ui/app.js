@@ -6,6 +6,7 @@ let activeFilter = "accepted";
 let searchQuery = "";
 let logCount = 0;
 let isDiscordConnected = false;
+let isRunnerActive = false;
 let pendingRestartAction = null;
 
 // Live smooth timer state for the currently active quest
@@ -149,6 +150,14 @@ function updateSmartGuide() {
     smartStepBadge.textContent = "STEP 1";
     smartMsg.innerHTML = "Connect to Discord first so BELUGA can sync your quests (asks permission before restarting).";
     smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="document.getElementById('restart-discord-btn').click()">↻ Connect Discord</button>`;
+    return;
+  }
+
+  if (isRunnerActive) {
+    smartBanner.classList.add("ready");
+    smartStepBadge.textContent = "RUNNING";
+    smartMsg.innerHTML = "Quests are currently <b>running automatically</b>. You can monitor progress below or click <b>■ Stop</b>.";
+    smartActionSlot.innerHTML = `<button class="pill-btn danger sm" onclick="document.getElementById('stop-all-btn').click()">■ Stop</button>`;
     return;
   }
 
@@ -373,7 +382,14 @@ window.openQuestInDiscord = async (questId) => {
 };
 
 window.runSingleQuest = async (questId) => {
+  if (isRunnerActive) return;
   if (!(await ensureConnectedWithPermission())) return;
+  isRunnerActive = true;
+  runAllBtn.disabled = true;
+  runAllBtn.textContent = "⏳ Starting...";
+  stopAllBtn.disabled = false;
+  heroState.textContent = "STARTING";
+  heroState.className = "live-tag running";
   const q = allQuests.find(x => x.id === questId);
   if (q) {
     activeQuestId = q.id;
@@ -382,7 +398,11 @@ window.runSingleQuest = async (questId) => {
     liveTotalSec = q.secondsNeeded || 0;
     liveLastTickMs = Date.now();
     q.isRunning = true;
+    heroTitle.textContent = q.questName;
+    heroSub.textContent = `Starting ${q.questName}...`;
     renderQuests();
+  } else {
+    updateSmartGuide();
   }
   addLog(`Starting quest ${questId}...`);
   try {
@@ -391,7 +411,12 @@ window.runSingleQuest = async (questId) => {
       autoClaim: optAutoclaim.checked
     });
   } catch (err) {
+    isRunnerActive = false;
     activeQuestId = null;
+    runAllBtn.disabled = false;
+    runAllBtn.textContent = "▶ Start All";
+    stopAllBtn.disabled = true;
+    updateSmartGuide();
     addLog(`Run error: ${err}`);
   }
 };
@@ -482,7 +507,9 @@ listen("studio-event", (event) => {
     }
   } else if (kind === "STATE") {
     const running = Boolean(data.running);
+    isRunnerActive = running;
     runAllBtn.disabled = running;
+    runAllBtn.textContent = running ? "● Running..." : "▶ Start All";
     stopAllBtn.disabled = !running;
     heroState.textContent = (data.stateLabel || (running ? "RUNNING" : "IDLE")).toUpperCase();
     heroState.className = `live-tag ${running ? "running" : data.stateLabel === "Completed" ? "done" : ""}`;
@@ -494,6 +521,8 @@ listen("studio-event", (event) => {
       activeQuestId = null;
       allQuests.forEach(q => q.isRunning = false);
       renderQuests();
+    } else {
+      updateSmartGuide();
     }
   } else if (kind === "ENGINE_INFO") {
     if (data.exePath) {
@@ -515,7 +544,20 @@ listen("studio-event", (event) => {
 });
 
 runAllBtn.addEventListener("click", async () => {
-  if (!(await ensureConnectedWithPermission())) return;
+  if (isRunnerActive) return;
+  runAllBtn.disabled = true;
+  runAllBtn.textContent = "⏳ Starting...";
+  if (!(await ensureConnectedWithPermission())) {
+    runAllBtn.disabled = false;
+    runAllBtn.textContent = "▶ Start All";
+    return;
+  }
+  isRunnerActive = true;
+  stopAllBtn.disabled = false;
+  heroState.textContent = "STARTING";
+  heroState.className = "live-tag running";
+  heroSub.textContent = "Connecting to Discord & queuing accepted quests...";
+  updateSmartGuide();
   addLog("Starting all accepted quests...");
   try {
     await invoke("run_quests", {
@@ -523,12 +565,22 @@ runAllBtn.addEventListener("click", async () => {
       autoClaim: optAutoclaim.checked
     });
   } catch (err) {
+    isRunnerActive = false;
+    runAllBtn.disabled = false;
+    runAllBtn.textContent = "▶ Start All";
+    stopAllBtn.disabled = true;
+    updateSmartGuide();
     addLog(`Run error: ${err}`);
   }
 });
 
-stopAllBtn.addEventListener("click", async () => { activeQuestId = null; liveTotalSec = 0;
+stopAllBtn.addEventListener("click", async () => {
+  isRunnerActive = false;
   activeQuestId = null;
+  liveTotalSec = 0;
+  runAllBtn.disabled = false;
+  runAllBtn.textContent = "▶ Start All";
+  stopAllBtn.disabled = true;
   allQuests.forEach(q => q.isRunning = false);
   renderQuests();
   addLog("Stopping active quests...");
