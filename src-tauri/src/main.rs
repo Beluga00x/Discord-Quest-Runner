@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ const EMBEDDED_QUEST_MONITOR: &str = r#"
                     percent: 100,
                     completed: completedQuests,
                     total: totalQuests,
-                    detail: "All quests finished! Claim your rewards in Discord."
+                    detail: "All quests finished! Click CLAIM below or claim in Discord."
                 });
                 return;
             }
@@ -180,7 +180,7 @@ const EMBEDDED_QUEST_MONITOR: &str = r#"
                         percent: 100,
                         completed: completedQuests,
                         total: totalQuests,
-                        detail: "Quest completed!"
+                        detail: "Quest completed! Click CLAIM to collect reward."
                     });
                     doNextQuest();
                 };
@@ -226,39 +226,67 @@ const EMBEDDED_QUEST_MONITOR: &str = r#"
 
             } else if (taskName === "WATCH_VIDEO" || taskName === "WATCH_VIDEO_ON_MOBILE") {
                 const speed = 7;
+                const maxFuture = 10;
+                const intervalMs = 1000;
+                const enrolledAt = new Date(quest.userStatus.enrolledAt).getTime();
                 let completed = false;
+
+                sendUI({
+                    status: "RUNNING",
+                    questName,
+                    percent: Number(((secondsDone / secondsNeeded) * 100).toFixed(1)),
+                    completed: completedQuests,
+                    total: totalQuests,
+                    detail: `Watching Video  •  ${fmtTime(secondsDone)} / ${fmtTime(secondsNeeded)}`
+                });
+
                 (async () => {
                     try {
                         while (!window.__questMonitorCancelled) {
-                            const remaining = Math.min(speed, secondsNeeded - secondsDone);
-                            await new Promise(resolve => setTimeout(resolve, remaining * 1000));
-                            if (window.__questMonitorCancelled) return;
-
+                            const maxAllowed = Math.floor((Date.now() - enrolledAt) / 1000) + maxFuture;
+                            const diff = maxAllowed - secondsDone;
                             const timestamp = secondsDone + speed;
-                            const res = await api.post({
-                                url: `/quests/${quest.id}/video-progress`,
-                                body: { timestamp: Math.min(secondsNeeded, timestamp + Math.random()) }
-                            });
-                            if (window.__questMonitorCancelled) return;
 
-                            completed = res.body.completed_at != null;
-                            secondsDone = Math.min(secondsNeeded, timestamp);
-                            sendUI({
-                                status: "RUNNING",
-                                questName,
-                                percent: Number(((secondsDone / secondsNeeded) * 100).toFixed(1)),
-                                completed: completedQuests,
-                                total: totalQuests,
-                                detail: `Watching Video  •  ${fmtTime(secondsDone)} / ${fmtTime(secondsNeeded)}`
-                            });
-                            if (timestamp >= secondsNeeded) break;
+                            if (diff >= speed) {
+                                const res = await api.post({
+                                    url: `/quests/${quest.id}/video-progress`,
+                                    body: { timestamp: Math.min(secondsNeeded, timestamp + Math.random()) }
+                                });
+                                if (window.__questMonitorCancelled) return;
+
+                                completed = res.body?.completed_at != null;
+                                secondsDone = Math.min(secondsNeeded, timestamp);
+                                sendUI({
+                                    status: "RUNNING",
+                                    questName,
+                                    percent: Number(((secondsDone / secondsNeeded) * 100).toFixed(1)),
+                                    completed: completedQuests,
+                                    total: totalQuests,
+                                    detail: `Watching Video  •  ${fmtTime(secondsDone)} / ${fmtTime(secondsNeeded)}`
+                                });
+                            }
+
+                            if (secondsDone >= secondsNeeded) break;
+                            await new Promise(resolve => setTimeout(resolve, intervalMs));
                         }
+
                         if (window.__questMonitorCancelled) return;
                         if (!completed) {
-                            await api.post({ url: `/quests/${quest.id}/video-progress`, body: { timestamp: secondsNeeded } });
+                            await api.post({
+                                url: `/quests/${quest.id}/video-progress`,
+                                body: { timestamp: secondsNeeded }
+                            });
                         }
+
                         completedQuests++;
-                        sendUI({ status: "QUEST_DONE", questName, percent: 100, completed: completedQuests, total: totalQuests, detail: "Quest completed!" });
+                        sendUI({
+                            status: "QUEST_DONE",
+                            questName,
+                            percent: 100,
+                            completed: completedQuests,
+                            total: totalQuests,
+                            detail: "Video quest completed! Click CLAIM to collect reward."
+                        });
                         doNextQuest();
                     } catch (err) {
                         sendUI({ status: "ERROR", questName, detail: `Video error: ${err?.message || err}` });
@@ -301,7 +329,7 @@ const EMBEDDED_QUEST_MONITOR: &str = r#"
                         }
                         if (window.__questMonitorCancelled) return;
                         completedQuests++;
-                        sendUI({ status: "QUEST_DONE", questName, percent: 100, completed: completedQuests, total: totalQuests, detail: "Quest completed!" });
+                        sendUI({ status: "QUEST_DONE", questName, percent: 100, completed: completedQuests, total: totalQuests, detail: "Activity quest completed! Click CLAIM." });
                         doNextQuest();
                     } catch (err) {
                         sendUI({ status: "ERROR", questName, detail: `Activity error: ${err?.message || err}` });
@@ -316,6 +344,68 @@ const EMBEDDED_QUEST_MONITOR: &str = r#"
         sendUI({ status: "ERROR", questName: "Script Error", detail: fatalErr?.message || String(fatalErr) });
     }
 })();
+"#;
+
+const EMBEDDED_CLAIM_SCRIPT: &str = r#"
+(async () => {
+    try {
+        delete window.$;
+        let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
+        webpackChunkdiscord_app.pop();
+
+        let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
+        let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
+
+        if (!QuestsStore || !api) {
+            return JSON.stringify({ ok: false, message: "Discord modules not ready yet." });
+        }
+
+        const claimable = [...QuestsStore.quests.values()].filter(
+            x => x.userStatus?.completedAt && !x.userStatus?.claimedAt
+        );
+
+        if (claimable.length === 0) {
+            return JSON.stringify({ ok: true, claimed: 0, message: "No unclaimed completed quests found." });
+        }
+
+        let claimedCount = 0;
+        let failedNames = [];
+
+        for (const q of claimable) {
+            const name = q.config?.messages?.questName || q.id;
+            try {
+                await api.post({
+                    url: `/quests/${q.id}/claim-reward`,
+                    body: { platform: 0, location: 11 }
+                });
+                claimedCount++;
+            } catch (_) {
+                failedNames.push(name);
+            }
+        }
+
+        if (failedNames.length > 0 && claimedCount === 0) {
+            return JSON.stringify({
+                ok: false,
+                message: `Could not auto-claim (${failedNames.join(", ")}). Claim manually inside Discord.`
+            });
+        } else if (failedNames.length > 0) {
+            return JSON.stringify({
+                ok: true,
+                claimed: claimedCount,
+                message: `Claimed ${claimedCount} reward(s). Claim remaining (${failedNames.join(", ")}) in Discord.`
+            });
+        }
+
+        return JSON.stringify({
+            ok: true,
+            claimed: claimedCount,
+            message: `Successfully claimed ${claimedCount} quest reward(s)!`
+        });
+    } catch (e) {
+        return JSON.stringify({ ok: false, message: e?.message || String(e) });
+    }
+})()
 "#;
 
 struct DiscordInstall {
@@ -571,6 +661,66 @@ async fn check_setup(state: State<'_, AppState>) -> Result<SetupStatus, String> 
 }
 
 #[tauri::command]
+async fn claim_rewards(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let preferred = *state.active_port.lock().unwrap();
+    let (_, ws_url) = find_ready_discord_ws(preferred)
+        .await
+        .ok_or_else(|| "Discord is not ready. Click START first so Discord opens with debug support.".to_string())?;
+
+    let (mut ws, _) = connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("Failed to connect to Discord: {}", e))?;
+
+    let eval_cmd = json!({
+        "id": 777,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": EMBEDDED_CLAIM_SCRIPT,
+            "userGesture": true,
+            "awaitPromise": true,
+            "returnByValue": true
+        }
+    });
+    ws.send(Message::Text(eval_cmd.to_string()))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut reply_msg = "Claim request sent.".to_string();
+    let mut ok = true;
+
+    if let Ok(Some(Ok(Message::Text(raw)))) = tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            if let Some(val_str) = parsed.pointer("/result/result/value").and_then(|v| v.as_str()) {
+                if let Ok(res_obj) = serde_json::from_str::<Value>(val_str) {
+                    ok = res_obj.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if let Some(m) = res_obj.get("message").and_then(|v| v.as_str()) {
+                        reply_msg = m.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = ws.close(None).await;
+
+    let _ = app.emit(
+        "quest-ui",
+        QuestPayload {
+            status: if ok { "CLAIMED".into() } else { "ERROR".into() },
+            quest_name: None,
+            app_id: None,
+            app_name: None,
+            percent: None,
+            completed: None,
+            total: None,
+            detail: Some(reply_msg),
+        },
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
 async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     *state.is_running.lock().unwrap() = false;
     cleanup_dummy(&state);
@@ -806,6 +956,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             check_setup,
             start_quests,
+            claim_rewards,
             stop_quests
         ])
         .on_window_event(|window, event| {
