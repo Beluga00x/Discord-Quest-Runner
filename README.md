@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🐾 NekoQuest
+# 🐾 DISCORD QUEST RUNNER
 ### *Native Windows Discord Quest Automator — Built with Rust (Tauri) + Real-Time GitHub Sync*
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-7c5cff?style=for-the-badge&logo=windows&logoColor=white)](#how-to-download)
@@ -46,7 +46,7 @@
 
 ---
 
-## ✨ What Makes NekoQuest Different
+## ✨ What Makes BELUGA QUEST RUNNER Different
 
 * **Silent Win32 Game Process Runner:** Spawns clean native Windows background processes (`HWND`) matched to each quest's Discord Application ID so Discord detects active gameplay natively.
 * **Smart Queue & Pause/Resume Control:** Runs accepted quests sequentially, reads existing quest progress from Discord, and lets you pause or resume without breaking active sessions.
