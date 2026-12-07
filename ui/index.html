@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NekoQuest — Discord Quest Automator</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="ambient-glow glow-1"></div>
+  <div class="ambient-glow glow-2"></div>
+
+  <!-- Startup Auto-Check Update Popup Modal -->
+  <div class="modal-backdrop" id="update-popup-modal">
+    <div class="modal-card">
+      <div class="modal-head-row">
+        <div>
+          <span class="upd-badge">NEW RELEASE ON GITHUB</span>
+          <h3 class="modal-title" id="upd-pop-title" style="margin-top:8px;">Update Available!</h3>
+        </div>
+        <button id="upd-pop-close" class="mini-icon-btn">✕</button>
+      </div>
+      <p class="modal-desc" id="upd-pop-desc">A newer version of NekoQuest is ready to install.</p>
+      <div class="upd-release-notes" id="upd-pop-notes" style="margin-bottom:16px;"></div>
+      <div class="modal-actions">
+        <button id="upd-pop-later" class="pill-btn ghost">Later</button>
+        <button id="upd-pop-gh" class="pill-btn ghost">GitHub</button>
+        <button id="upd-pop-install" class="pill-btn mint">⬇ Install Update Now</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal for Restarting Discord -->
+  <div class="modal-backdrop" id="restart-modal">
+    <div class="modal-card">
+      <div class="modal-icon">🐱</div>
+      <h3 class="modal-title" id="modal-title">Permission to Restart Discord</h3>
+      <p class="modal-desc" id="modal-desc">
+        To sync and complete your Discord quests automatically, Discord needs to restart once with its local debug bridge enabled.
+      </p>
+      <div class="modal-note">
+        • Any active voice call or screen share will briefly disconnect.<br/>
+        • Your Discord login and settings remain 100% safe.
+      </div>
+      <div class="modal-actions">
+        <button id="modal-cancel-btn" class="pill-btn ghost">Not Now</button>
+        <button id="modal-confirm-btn" class="pill-btn primary">Yes, Restart & Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quest Details Modal -->
+  <div class="modal-backdrop" id="details-modal">
+    <div class="modal-card wide">
+      <div class="modal-head-row">
+        <div>
+          <span class="qc-chip" id="det-task-type">Desktop Game</span>
+          <h3 class="modal-title" id="det-title" style="margin-top:6px;">Quest Details</h3>
+        </div>
+        <button id="det-close-btn" class="mini-icon-btn">✕</button>
+      </div>
+      <p class="modal-desc" id="det-desc">Quest details...</p>
+      <div class="det-grid">
+        <div class="det-box">
+          <span class="det-lbl">REWARD</span>
+          <strong id="det-reward">—</strong>
+        </div>
+        <div class="det-box">
+          <span class="det-lbl">GAME / APP</span>
+          <strong id="det-appid">—</strong>
+        </div>
+        <div class="det-box">
+          <span class="det-lbl">PROGRESS</span>
+          <strong id="det-progress">00:00 / 00:00 (0%)</strong>
+        </div>
+        <div class="det-box">
+          <span class="det-lbl">EXPIRES ON</span>
+          <strong id="det-expires">—</strong>
+        </div>
+        <div class="det-box">
+          <span class="det-lbl">CURRENT STATUS</span>
+          <strong id="det-status">—</strong>
+        </div>
+        <div class="det-box">
+          <span class="det-lbl">ENGINE</span>
+          <strong id="det-method">Win32 Process + Real-Time Sync</strong>
+        </div>
+      </div>
+      <div class="modal-actions" id="det-actions"></div>
+    </div>
+  </div>
+
+  <div class="shell">
+    <!-- Top Floating Command Bar -->
+    <header class="top-dock">
+      <div class="brand-cluster">
+        <div class="neko-avatar" title="NekoQuest">
+          <svg viewBox="0 0 64 64" width="32" height="32" xmlns="http://www.w3.org/2000/svg">
+            <polygon points="12,30 15,8 28,21" fill="#ffffff" />
+            <polygon points="52,30 49,8 36,21" fill="#ffffff" />
+            <polygon points="15,27 17,13 25,21" fill="#ff9ec4" />
+            <polygon points="49,27 47,13 39,21" fill="#ff9ec4" />
+            <ellipse cx="32" cy="37" rx="20" ry="16" fill="#ffffff" />
+            <ellipse cx="18.5" cy="40.5" rx="3.4" ry="1.8" fill="#ffb3d1" />
+            <ellipse cx="45.5" cy="40.5" rx="3.4" ry="1.8" fill="#ffb3d1" />
+            <circle cx="24" cy="35" r="3.2" fill="#181822" />
+            <circle cx="40" cy="35" r="3.2" fill="#181822" />
+            <circle cx="23" cy="33.8" r="1.15" fill="#ffffff" />
+            <circle cx="39" cy="33.8" r="1.15" fill="#ffffff" />
+            <polygon points="30,39 34,39 32,41.6" fill="#ff85b3" />
+            <path d="M27.5 42 Q29.8 45.2 32 42 Q34.2 45.2 36.5 42" stroke="#181822" stroke-width="1.8" fill="none" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-row">
+            <span class="brand-name">NekoQuest</span>
+            <span class="version-chip" id="app-ver-chip">v6.0.0</span>
+            <button id="top-update-pill" class="upd-top-pill" style="display:none;" title="Update available">⬆ Update</button>
+          </div>
+          <div class="conn-pill-row">
+            <span id="conn-dot" class="status-dot amber"></span>
+            <span id="conn-text">Checking Discord...</span>
+            <button id="restart-discord-btn" class="restart-pill-btn" title="Restart Discord to Connect">↻ Restart</button>
+            <span id="gh-live-pill" class="gh-live-pill" title="Real-time GitHub Sync Status">● GitHub Live</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Center Telemetry Pills -->
+      <div class="telemetry-strip">
+        <div class="tele-item">
+          <span class="tele-num" id="stat-ready">0</span>
+          <span class="tele-lbl">Ready</span>
+        </div>
+        <div class="tele-sep"></div>
+        <div class="tele-item">
+          <span class="tele-num mint" id="stat-unclaimed">0</span>
+          <span class="tele-lbl">Unclaimed</span>
+        </div>
+        <div class="tele-sep"></div>
+        <div class="tele-item">
+          <span class="tele-num violet" id="stat-claimed">0</span>
+          <span class="tele-lbl">Claimed</span>
+        </div>
+      </div>
+
+      <!-- Right Global Controls -->
+      <div class="dock-controls">
+        <label class="toggle-chip" title="Automatically claim rewards when quests complete">
+          <input type="checkbox" id="opt-autoclaim" checked />
+          <span>Auto-Claim</span>
+        </label>
+        <button id="refresh-btn" class="pill-btn ghost" title="Reload Quests from Discord">↻ Sync</button>
+        <button id="claim-all-btn" class="pill-btn mint">Claim All</button>
+        <button id="run-all-btn" class="pill-btn primary">▶ Start All</button>
+        <button id="stop-all-btn" class="pill-btn danger" disabled>■ Stop</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace: Left Sidebar + Right Content -->
+    <div class="workspace-body">
+      <!-- Left Vertical Navigation Sidebar -->
+      <aside class="left-nav-rail">
+        <div class="nav-group-label">QUESTS</div>
+        <button class="side-tab active" data-filter="accepted">
+          <span class="st-left"><span class="st-ico">▶</span> Accepted</span>
+          <span class="st-badge" id="tab-cnt-accepted">0</span>
+        </button>
+        <button class="side-tab" data-filter="available">
+          <span class="st-left"><span class="st-ico">✦</span> Not Accepted</span>
+          <span class="st-badge" id="tab-cnt-available">0</span>
+        </button>
+        <button class="side-tab" data-filter="completed">
+          <span class="st-left"><span class="st-ico">★</span> Ready to Claim</span>
+          <span class="st-badge mint" id="tab-cnt-completed">0</span>
+        </button>
+        <button class="side-tab" data-filter="claimed">
+          <span class="st-left"><span class="st-ico">✓</span> Claimed</span>
+          <span class="st-badge" id="tab-cnt-claimed">0</span>
+        </button>
+
+        <div class="nav-divider"></div>
+        <div class="nav-group-label">SYSTEM</div>
+        <button class="side-tab" data-filter="updates">
+          <span class="st-left"><span class="st-ico">↻</span> App Updates</span>
+          <span id="upd-dot-badge" class="upd-mini-dot" style="display:none;">●</span>
+        </button>
+
+        <div class="side-accept-wrap">
+          <button id="side-accept-btn" class="side-accept-btn" title="View & Accept Available Quests">✦ Accept Quests</button>
+        </div>
+      </aside>
+
+      <!-- Right Main Content Column -->
+      <div class="right-stage">
+        <!-- Dynamic Smart Action Banner -->
+        <div class="smart-banner" id="smart-banner">
+          <div class="smart-left">
+            <span class="smart-badge" id="smart-step-badge">STEP 1</span>
+            <span class="smart-msg" id="smart-msg">Checking if Discord is connected...</span>
+          </div>
+          <div class="smart-right" id="smart-action-slot">
+            <button class="pill-btn primary sm" onclick="document.getElementById('restart-discord-btn').click()">Connect Discord</button>
+          </div>
+        </div>
+
+        <!-- Spotlight Command Stage -->
+        <section class="spotlight-deck" id="spotlight-deck">
+          <div class="spot-left">
+            <div class="ring-wrap">
+              <svg class="prog-ring" width="64" height="64" viewBox="0 0 68 68">
+                <circle class="ring-bg" cx="34" cy="34" r="28" />
+                <circle class="ring-fg" id="hero-ring" cx="34" cy="34" r="28" stroke-dasharray="175.93" stroke-dashoffset="175.93" />
+              </svg>
+              <span class="ring-pct" id="hero-pct">0%</span>
+            </div>
+            <div class="spot-info">
+              <div class="spot-eyebrow">
+                <span class="live-tag" id="hero-state">IDLE</span>
+                <span class="queue-tag" id="hero-queue">Queue: 0</span>
+                <span class="native-tag" id="hero-native-exe">Ready</span>
+              </div>
+              <h2 class="spot-title" id="hero-title">No quest running right now</h2>
+              <p class="spot-sub" id="hero-sub">Click <b>▶ Start All</b> above (or <b>▶ Run / Resume</b> on any quest card) to complete quests automatically.</p>
+            </div>
+          </div>
+
+          <div class="spot-right">
+            <div class="timer-readout" id="hero-timer">00:00 / 00:00</div>
+            <div class="spot-bar">
+              <div class="spot-bar-fill" id="hero-bar-fill" style="width: 0%;"></div>
+            </div>
+            <div class="sync-note" id="hero-sync-note">Server synced: 00:00</div>
+          </div>
+        </section>
+
+        <!-- App Updates Card View (Visible when 'App Updates' is selected in Left Sidebar) -->
+        <section class="updates-panel" id="updates-panel" style="display: none;">
+          <div class="upd-card-box">
+            <h3 class="upd-card-title">App Updates</h3>
+            <div class="upd-card-ver" id="upd-card-ver">Current version: v6.0.0 (GitHub: Beluga00x/Discord-Quest-Runner)</div>
+            <div class="gh-live-grid">
+              <div class="gh-stat-box">
+                <span class="gh-stat-lbl">GITHUB CONNECTION</span>
+                <strong id="gh-conn-val" style="color:#34d399;">● Connected (Real-Time)</strong>
+              </div>
+              <div class="gh-stat-box">
+                <span class="gh-stat-lbl">LATEST GITHUB RELEASE</span>
+                <strong id="gh-rel-val">Checking...</strong>
+              </div>
+              <div class="gh-stat-box">
+                <span class="gh-stat-lbl">LATEST COMMIT</span>
+                <strong id="gh-commit-val">Syncing...</strong>
+              </div>
+              <div class="gh-stat-box">
+                <span class="gh-stat-lbl">LAST REAL-TIME SYNC</span>
+                <strong id="gh-sync-time">Just now</strong>
+              </div>
+            </div>
+            <p class="upd-card-desc" id="upd-card-desc">Click 'Check for Updates' to see if a newer release is available.</p>
+            <div class="upd-card-actions">
+              <button id="manual-check-upd-btn" class="upd-check-btn">Check for Updates</button>
+              <button id="manual-install-upd-btn" class="pill-btn mint" style="display: none;">⬇ Install Update Now</button>
+              <button id="manual-open-gh-btn" class="pill-btn ghost" style="display: none;">Open GitHub Release</button>
+            </div>
+            <div class="upd-release-notes" id="upd-release-notes" style="display: none;"></div>
+          </div>
+        </section>
+
+        <!-- Quests Deck Grid -->
+        <main class="deck-grid" id="quests-grid">
+          <div class="empty-card">
+            Waiting to connect to Discord... Click <b>↻ Restart</b> at the top if Discord is already open.
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <!-- Collapsible Bottom Activity Drawer -->
+    <footer class="log-drawer" id="log-drawer">
+      <div class="drawer-header" id="drawer-toggle">
+        <div class="drawer-title">
+          <span class="pulse-dot"></span>
+          <span>Activity Log</span>
+          <span class="log-badge" id="log-count">0</span>
+        </div>
+        <span class="drawer-latest" id="drawer-latest">Ready.</span>
+        <span class="drawer-arrow" id="drawer-arrow">▲</span>
+      </div>
+      <div class="drawer-body" id="console-logs"></div>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,863 @@
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+let allQuests = [];
+let activeFilter = "accepted";
+let searchQuery = "";
+let logCount = 0;
+let isDiscordConnected = false;
+let pendingRestartAction = null;
+
+// Live smooth timer state for the currently active quest
+let activeQuestId = null;
+let liveDisplaySec = 0;
+let liveServerSec = 0;
+let liveTotalSec = 0;
+let liveLastTickMs = 0;
+
+const connDot = document.getElementById("conn-dot");
+const connText = document.getElementById("conn-text");
+const questsGrid = document.getElementById("quests-grid");
+const consoleLogs = document.getElementById("console-logs");
+const drawerLatest = document.getElementById("drawer-latest");
+const logCountEl = document.getElementById("log-count");
+const logDrawer = document.getElementById("log-drawer");
+const drawerArrow = document.getElementById("drawer-arrow");
+
+const statReady = document.getElementById("stat-ready");
+const statUnclaimed = document.getElementById("stat-unclaimed");
+const statClaimed = document.getElementById("stat-claimed");
+
+const smartBanner = document.getElementById("smart-banner");
+const smartStepBadge = document.getElementById("smart-step-badge");
+const smartMsg = document.getElementById("smart-msg");
+const smartActionSlot = document.getElementById("smart-action-slot");
+
+const heroRing = document.getElementById("hero-ring");
+const heroPct = document.getElementById("hero-pct");
+const heroState = document.getElementById("hero-state");
+const heroQueue = document.getElementById("hero-queue");
+const heroNativeExe = document.getElementById("hero-native-exe");
+const heroTitle = document.getElementById("hero-title");
+const heroSub = document.getElementById("hero-sub");
+const heroTimer = document.getElementById("hero-timer");
+const heroBarFill = document.getElementById("hero-bar-fill");
+const heroSyncNote = document.getElementById("hero-sync-note");
+
+const runAllBtn = document.getElementById("run-all-btn");
+const stopAllBtn = document.getElementById("stop-all-btn");
+const refreshBtn = document.getElementById("refresh-btn");
+const claimAllBtn = document.getElementById("claim-all-btn");
+const restartDiscordBtn = document.getElementById("restart-discord-btn");
+const optAutoclaim = document.getElementById("opt-autoclaim");
+
+
+const restartModal = document.getElementById("restart-modal");
+const modalTitle = document.getElementById("modal-title");
+const modalDesc = document.getElementById("modal-desc");
+const modalCancelBtn = document.getElementById("modal-cancel-btn");
+const modalConfirmBtn = document.getElementById("modal-confirm-btn");
+
+const detailsModal = document.getElementById("details-modal");
+const detCloseBtn = document.getElementById("det-close-btn");
+
+const RING_CIRCUMFERENCE = 175.93;
+
+function addLog(msg) {
+  logCount++;
+  logCountEl.textContent = String(logCount);
+  drawerLatest.textContent = msg;
+  const line = document.createElement("div");
+  line.className = "log-line";
+  const now = new Date().toLocaleTimeString();
+  line.innerHTML = `<span class="log-time">[${now}]</span>${escapeHtml(msg)}`;
+  consoleLogs.appendChild(line);
+  consoleLogs.scrollTop = consoleLogs.scrollHeight;
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function setHeroProgress(pct, doneSec, totalSec, serverSec) {
+  const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+  const offset = RING_CIRCUMFERENCE - (clamped / 100) * RING_CIRCUMFERENCE;
+  heroRing.style.strokeDashoffset = String(offset.toFixed(2));
+  heroRing.style.stroke = clamped >= 100 ? "#34d399" : "#38bdf8";
+  heroPct.textContent = `${Math.round(clamped)}%`;
+  heroBarFill.style.width = `${clamped.toFixed(1)}%`;
+  if (typeof doneSec === "number" && typeof totalSec === "number") {
+    heroTimer.textContent = `${fmtTime(doneSec)} / ${fmtTime(totalSec)}`;
+  }
+  if (typeof serverSec === "number") {
+    heroSyncNote.textContent = `Server synced: ${fmtTime(serverSec)}`;
+  }
+}
+
+// Smooth 1-second visual ticker while waiting for Discord's 30s server heartbeat
+setInterval(() => {
+  if (!activeQuestId || liveTotalSec <= 0) return;
+  const now = Date.now();
+  const delta = (now - liveLastTickMs) / 1000;
+  liveLastTickMs = now;
+
+  // Never drift more than 55s ahead of last confirmed Discord server value
+  const ceiling = Math.max(0, liveTotalSec - 1);
+  if (liveDisplaySec < ceiling) {
+    liveDisplaySec = Math.min(ceiling, liveDisplaySec + delta);
+    const pct = (liveDisplaySec / liveTotalSec) * 100;
+    setHeroProgress(pct, liveDisplaySec, liveTotalSec, liveServerSec);
+
+    const q = allQuests.find(x => x.id === activeQuestId);
+    if (q && q.isRunning) {
+      q.secondsDone = liveDisplaySec;
+      const fillEl = document.getElementById(`q-fill-${q.id}`);
+      const metaEl = document.getElementById(`q-meta-${q.id}`);
+      if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+      if (metaEl) metaEl.innerHTML = `<span>${fmtTime(liveDisplaySec)} / ${fmtTime(liveTotalSec)}</span><strong>${Math.round(pct)}%</strong>`;
+    }
+  }
+}, 1000);
+
+function taskLabel(t) {
+  switch (t) {
+    case "PLAY_ON_DESKTOP": return "Desktop Game";
+    case "WATCH_VIDEO": return "Video Quest";
+    case "WATCH_VIDEO_ON_MOBILE": return "Mobile Video";
+    case "STREAM_ON_DESKTOP": return "Stream Game";
+    case "PLAY_ACTIVITY": return "Activity";
+    default: return t || "Quest";
+  }
+}
+
+function updateSmartGuide() {
+  const acceptedReady = allQuests.filter(q => q.enrolled && !q.completed && !q.expired);
+  const unclaimed = allQuests.filter(q => q.completed && !q.claimed);
+
+  if (!isDiscordConnected) {
+    smartBanner.classList.remove("ready");
+    smartStepBadge.textContent = "STEP 1";
+    smartMsg.innerHTML = "Connect to Discord first so NekoQuest can sync your quests (asks permission before restarting).";
+    smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="document.getElementById('restart-discord-btn').click()">↻ Connect Discord</button>`;
+    return;
+  }
+
+  if (acceptedReady.length > 0) {
+    smartBanner.classList.add("ready");
+    smartStepBadge.textContent = "READY";
+    smartMsg.innerHTML = `You have <b>${acceptedReady.length} accepted quest(s)</b> ready (including partially completed ones). Click <b>▶ Start All</b>!`;
+    smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="document.getElementById('run-all-btn').click()">▶ Start All</button>`;
+  } else if (unclaimed.length > 0) {
+    smartBanner.classList.add("ready");
+    smartStepBadge.textContent = "CLAIM";
+    smartMsg.innerHTML = `<b>${unclaimed.length} quest(s)</b> finished! Click <b>Claim All</b> to collect your rewards.`;
+    smartActionSlot.innerHTML = `<button class="pill-btn mint sm" onclick="document.getElementById('claim-all-btn').click()">Claim All</button>`;
+  } else {
+    smartBanner.classList.remove("ready");
+    smartStepBadge.textContent = "STEP 2";
+    smartMsg.innerHTML = "Open <b>Not Accepted</b> tab (or Discord → Discover → Quests), accept a quest, then click <b>↻ Sync</b>.";
+    smartActionSlot.innerHTML = `<button class="pill-btn ghost sm" onclick="document.getElementById('refresh-btn').click()">↻ Sync Quests</button>`;
+  }
+}
+
+function askRestartPermission(titleText, descText, onApproved) {
+  modalTitle.textContent = titleText;
+  modalDesc.textContent = descText;
+  pendingRestartAction = onApproved;
+  restartModal.classList.add("open");
+}
+
+modalCancelBtn.addEventListener("click", () => {
+  restartModal.classList.remove("open");
+  pendingRestartAction = null;
+  addLog("Discord restart cancelled by user.");
+});
+
+modalConfirmBtn.addEventListener("click", async () => {
+  restartModal.classList.remove("open");
+  const action = pendingRestartAction;
+  pendingRestartAction = null;
+  if (typeof action === "function") {
+    await action();
+  }
+});
+
+detCloseBtn.addEventListener("click", () => detailsModal.classList.remove("open"));
+detailsModal.addEventListener("click", (e) => {
+  if (e.target === detailsModal) detailsModal.classList.remove("open");
+});
+
+window.openQuestDetails = (questId) => {
+  const q = allQuests.find(x => x.id === questId);
+  if (!q) return;
+
+  const shownVal = (q.id === activeQuestId && liveDisplaySec > q.secondsDone && !q.completed) ? liveDisplaySec : q.secondsDone; const pct = q.secondsNeeded > 0 ? Math.min(100, (shownVal / q.secondsNeeded) * 100) : 0;
+  document.getElementById("det-task-type").textContent = taskLabel(q.taskType);
+  document.getElementById("det-title").textContent = q.questName;
+  document.getElementById("det-desc").textContent = q.description || `Complete the ${taskLabel(q.taskType)} objective for ${q.appName} to earn ${q.rewardName}.`;
+  document.getElementById("det-reward").textContent = q.rewardName || "Discord Reward";
+  document.getElementById("det-appid").textContent = `${q.appName} (ID: ${q.appId || "N/A"})`;
+  document.getElementById("det-progress").textContent = `${fmtTime(q.secondsDone)} / ${fmtTime(q.secondsNeeded)} (${pct.toFixed(1)}%)`;
+  document.getElementById("det-expires").textContent = q.expiresLabel || "Active";
+  document.getElementById("det-status").textContent = q.claimed
+    ? "Reward Claimed ✓"
+    : q.completed
+    ? "Completed (Ready to Claim)"
+    : q.secondsDone > 0
+    ? `In Progress (${Math.round(pct)}% completed)`
+    : q.enrolled
+    ? "Accepted & Ready to Run"
+    : "Not Accepted Yet";
+
+  const actionsEl = document.getElementById("det-actions");
+  if (q.claimed) {
+    actionsEl.innerHTML = `<button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>`;
+  } else if (q.completed) {
+    actionsEl.innerHTML = `
+      <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
+      <button class="pill-btn mint" onclick="document.getElementById('details-modal').classList.remove('open'); claimSingleQuest('${q.id}')">Claim Reward</button>
+    `;
+  } else if (!q.enrolled) {
+    actionsEl.innerHTML = `
+      <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
+      <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); openQuestInDiscord('${q.id}')">Open in Discord to Accept</button>
+    `;
+  } else {
+    const label = q.secondsDone > 0 ? `▶ Resume (${Math.round(pct)}%)` : "▶ Run This Quest";
+    actionsEl.innerHTML = `
+      <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
+      <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); runSingleQuest('${q.id}')">${label}</button>
+    `;
+  }
+
+  detailsModal.classList.add("open");
+};
+
+function renderQuests() {
+  const acceptedList = allQuests.filter(q => q.enrolled && !q.completed && !q.expired);
+  const availableList = allQuests.filter(q => !q.enrolled && !q.completed && !q.expired);
+  const completedList = allQuests.filter(q => q.completed && !q.claimed);
+  const claimedList = allQuests.filter(q => q.claimed);
+
+  statReady.textContent = String(acceptedList.length);
+  statUnclaimed.textContent = String(completedList.length);
+  statClaimed.textContent = String(claimedList.length);
+
+  document.getElementById("tab-cnt-accepted").textContent = String(acceptedList.length);
+  document.getElementById("tab-cnt-available").textContent = String(availableList.length);
+  document.getElementById("tab-cnt-completed").textContent = String(completedList.length);
+  document.getElementById("tab-cnt-claimed").textContent = String(claimedList.length);
+
+  updateSmartGuide();
+
+  let filtered = acceptedList;
+  if (activeFilter === "available") filtered = availableList;
+  else if (activeFilter === "completed") filtered = completedList;
+  else if (activeFilter === "claimed") filtered = claimedList;
+
+  if (searchQuery) {
+    filtered = filtered.filter(q =>
+      `${q.questName} ${q.appName} ${q.rewardName}`.toLowerCase().includes(searchQuery)
+    );
+  }
+
+  if (filtered.length === 0) {
+    const emptyHints = {
+      accepted: "No accepted quests in your queue right now.<br/>Switch to <b>Not Accepted</b> or accept a quest in Discord, then click <b>↻ Sync</b>.",
+      available: "No unaccepted quests found. Click <b>↻ Sync</b> to refresh from Discord.",
+      completed: "No completed quests waiting to be claimed.",
+      claimed: "No claimed quests yet."
+    };
+    questsGrid.innerHTML = `<div class="empty-card">${emptyHints[activeFilter] || "No quests found."}</div>`;
+    return;
+  }
+
+  questsGrid.innerHTML = filtered.map(q => {
+    const shownVal = (q.id === activeQuestId && liveDisplaySec > q.secondsDone && !q.completed) ? liveDisplaySec : q.secondsDone; const pct = q.secondsNeeded > 0 ? Math.min(100, (shownVal / q.secondsNeeded) * 100) : 0;
+    const isPartial = q.enrolled && !q.completed && q.secondsDone > 0;
+
+    let stateClass = isPartial ? "partial" : "";
+    let stateText = isPartial ? `${Math.round(pct)}% DONE` : (q.enrolled ? "ACCEPTED" : "NOT ACCEPTED");
+    let btnHtml = isPartial
+      ? `<button class="qc-action resume" onclick="event.stopPropagation(); runSingleQuest('${q.id}')">▶ Resume</button>`
+      : `<button class="qc-action" onclick="event.stopPropagation(); runSingleQuest('${q.id}')">▶ Run</button>`;
+
+    if (q.isRunning) {
+      stateClass = "running";
+      stateText = "RUNNING";
+      btnHtml = `<span style="font-size:10.5px;color:#38bdf8;font-weight:700;">Running...</span>`;
+    } else if (q.claimed) {
+      stateClass = "claimed";
+      stateText = "CLAIMED ✓";
+      btnHtml = `<button class="qc-action" disabled>Claimed</button>`;
+    } else if (q.completed) {
+      stateClass = "completed";
+      stateText = "COMPLETED";
+      btnHtml = `<button class="qc-action claim" onclick="event.stopPropagation(); claimSingleQuest('${q.id}')">Claim</button>`;
+    } else if (!q.enrolled) {
+      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Accept</button>`;
+    }
+
+    return `
+      <div class="q-card ${q.isRunning ? "running" : ""}" onclick="openQuestDetails('${q.id}')">
+        <div>
+          <div class="qc-head">
+            <span class="qc-chip">${escapeHtml(taskLabel(q.taskType))}</span>
+            <span class="qc-state ${stateClass}">${stateText}</span>
+          </div>
+          <div class="qc-title" title="${escapeHtml(q.questName)}">${escapeHtml(q.questName)}</div>
+          <div class="qc-game">${escapeHtml(q.appName)}</div>
+          <div class="qc-reward">★ ${escapeHtml(q.rewardName || "Discord Reward")}</div>
+        </div>
+        <div>
+          <div class="qc-meta" id="q-meta-${q.id}">
+            <span>${fmtTime(shownVal)} / ${fmtTime(q.secondsNeeded)}</span>
+            <strong>${Math.round(pct)}%</strong>
+          </div>
+          <div class="qc-track">
+            <div class="qc-fill ${q.completed ? "done" : ""}" id="q-fill-${q.id}" style="width: ${pct.toFixed(1)}%;"></div>
+          </div>
+          <div class="qc-foot">
+            <span class="qc-exp">${q.expiresLabel ? "Ends " + escapeHtml(q.expiresLabel) : ""}</span>
+            ${btnHtml}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function ensureConnectedWithPermission() {
+  const status = await invoke("check_discord_connection");
+  if (status.connected) {
+    isDiscordConnected = true;
+    return true;
+  }
+
+  return new Promise((resolve) => {
+    askRestartPermission(
+      "Permission to Restart Discord",
+      "Discord is not connected yet. Would you like NekoQuest to restart Discord now with its local debug bridge so your quests can sync and run?",
+      async () => {
+        try {
+          await invoke("restart_discord_with_debug");
+          await invoke("refresh_quests");
+          resolve(true);
+        } catch (err) {
+          addLog(`Restart error: ${err}`);
+          resolve(false);
+        }
+      }
+    );
+  });
+}
+
+window.openQuestInDiscord = async (questId) => {
+  if (!(await ensureConnectedWithPermission())) return;
+  addLog(`Opening quest ${questId} in Discord...`);
+  try {
+    await invoke("open_quest_in_discord", { questId });
+  } catch (err) {
+    addLog(`Open quest error: ${err}`);
+  }
+};
+
+window.runSingleQuest = async (questId) => {
+  if (!(await ensureConnectedWithPermission())) return;
+  const q = allQuests.find(x => x.id === questId);
+  if (q) {
+    activeQuestId = q.id;
+    liveServerSec = q.secondsDone || 0;
+    liveDisplaySec = q.secondsDone || 0;
+    liveTotalSec = q.secondsNeeded || 0;
+    liveLastTickMs = Date.now();
+    q.isRunning = true;
+    renderQuests();
+  }
+  addLog(`Starting quest ${questId}...`);
+  try {
+    await invoke("run_quests", {
+      targetQuestId: questId,
+      autoClaim: optAutoclaim.checked
+    });
+  } catch (err) {
+    activeQuestId = null;
+    addLog(`Run error: ${err}`);
+  }
+};
+
+window.claimSingleQuest = async (questId) => {
+  if (!(await ensureConnectedWithPermission())) return;
+  addLog(`Claiming reward for quest ${questId}...`);
+  try {
+    await invoke("claim_rewards", { targetQuestId: questId });
+  } catch (err) {
+    addLog(`Claim error: ${err}`);
+  }
+};
+
+document.getElementById("drawer-toggle").addEventListener("click", () => {
+  logDrawer.classList.toggle("open");
+  drawerArrow.textContent = logDrawer.classList.contains("open") ? "▼" : "▲";
+});
+
+document.querySelectorAll(".side-tab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".side-tab").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeFilter = btn.dataset.filter;
+    renderQuests();
+  });
+});
+
+
+
+listen("studio-event", (event) => {
+  const data = event.payload || {};
+  const kind = data.kind || "";
+
+  if (data.log) addLog(data.log);
+
+  if (kind === "QUEST_LIST" && Array.isArray(data.quests)) {
+    allQuests = data.quests.map(q => {
+      if (q.id === activeQuestId) q.isRunning = true;
+      return q;
+    });
+    renderQuests();
+  } else if (kind === "PROGRESS") {
+    const q = allQuests.find(x => x.id === data.questId);
+    if (q) {
+      if (typeof data.secondsDone === "number") {
+        q.secondsDone = data.secondsDone;
+        liveServerSec = data.secondsDone;
+        if (data.secondsDone > liveDisplaySec || data.completed) {
+          liveDisplaySec = data.secondsDone;
+        }
+        liveLastTickMs = Date.now();
+      }
+      if (data.completed) {
+        q.completed = true;
+        q.isRunning = false;
+        if (activeQuestId === q.id) activeQuestId = null;
+      } else {
+        q.isRunning = true;
+        activeQuestId = q.id;
+        liveTotalSec = q.secondsNeeded;
+      }
+      if (data.claimed) {
+        q.claimed = true;
+        q.completed = true;
+        q.isRunning = false;
+      }
+
+      const shownSec = data.completed ? q.secondsNeeded : Math.max(q.secondsDone, liveDisplaySec);
+      const pct = q.secondsNeeded > 0 ? (shownSec / q.secondsNeeded) * 100 : 100;
+      heroTitle.textContent = q.questName;
+      if (data.detail) heroSub.textContent = data.detail;
+      if (typeof data.remainingCount === "number") {
+        heroQueue.textContent = `Queue: ${data.remainingCount}`;
+      }
+      setHeroProgress(pct, shownSec, q.secondsNeeded, liveServerSec);
+      renderQuests();
+    }
+  } else if (kind === "STATE") {
+    const running = Boolean(data.running);
+    runAllBtn.disabled = running;
+    stopAllBtn.disabled = !running;
+    heroState.textContent = (data.stateLabel || (running ? "RUNNING" : "IDLE")).toUpperCase();
+    heroState.className = `live-tag ${running ? "running" : data.stateLabel === "Completed" ? "done" : ""}`;
+    if (typeof data.remainingCount === "number") {
+      heroQueue.textContent = `Queue: ${data.remainingCount}`;
+    }
+    if (data.detail) heroSub.textContent = data.detail;
+    if (!running) {
+      activeQuestId = null;
+      allQuests.forEach(q => q.isRunning = false);
+      renderQuests();
+    }
+  } else if (kind === "ENGINE_INFO") {
+    if (data.exePath) {
+      heroNativeExe.textContent = `Process: ${data.exePath}`;
+    } else if (data.procStatus) {
+      heroNativeExe.textContent = data.procStatus;
+    }
+  } else if (kind === "CONNECTION") {
+    isDiscordConnected = Boolean(data.connected);
+    if (data.connected) {
+      connDot.className = "status-dot green";
+      connText.textContent = `Connected • Port ${data.port || 9222}`;
+    } else {
+      connDot.className = "status-dot amber";
+      connText.textContent = data.label || "Not Connected";
+    }
+    updateSmartGuide();
+  }
+});
+
+runAllBtn.addEventListener("click", async () => {
+  if (!(await ensureConnectedWithPermission())) return;
+  addLog("Starting all accepted quests...");
+  try {
+    await invoke("run_quests", {
+      targetQuestId: null,
+      autoClaim: optAutoclaim.checked
+    });
+  } catch (err) {
+    addLog(`Run error: ${err}`);
+  }
+});
+
+stopAllBtn.addEventListener("click", async () => { activeQuestId = null; liveTotalSec = 0;
+  activeQuestId = null;
+  allQuests.forEach(q => q.isRunning = false);
+  renderQuests();
+  addLog("Stopping active quests...");
+  try {
+    await invoke("stop_quests");
+  } catch (err) {
+    addLog(`Stop error: ${err}`);
+  }
+});
+
+refreshBtn.addEventListener("click", async () => {
+  if (!(await ensureConnectedWithPermission())) return;
+  addLog("Syncing quests from Discord...");
+  try {
+    await invoke("refresh_quests");
+  } catch (err) {
+    addLog(`Sync error: ${err}`);
+  }
+});
+
+claimAllBtn.addEventListener("click", async () => {
+  if (!(await ensureConnectedWithPermission())) return;
+  addLog("Checking completed quests to claim rewards...");
+  try {
+    await invoke("claim_rewards", { targetQuestId: null });
+  } catch (err) {
+    addLog(`Claim error: ${err}`);
+  }
+});
+
+restartDiscordBtn.addEventListener("click", () => {
+  askRestartPermission(
+    "Permission to Restart Discord",
+    "Are you sure you want to close and restart Discord now so NekoQuest can connect to it?",
+    async () => {
+      try {
+        await invoke("restart_discord_with_debug");
+        await invoke("refresh_quests");
+      } catch (err) {
+        addLog(`Restart error: ${err}`);
+      }
+    }
+  );
+});
+
+window.addEventListener("DOMContentLoaded", async () => {
+  addLog("NekoQuest v6.0 ready. Checking Discord connection...");
+  try {
+    const status = await invoke("check_discord_connection");
+    isDiscordConnected = status.connected;
+    if (status.connected) {
+      connDot.className = "status-dot green";
+      connText.textContent = `Connected • Port ${status.port}`;
+      addLog(`Connected to Discord on port ${status.port}. Syncing quests...`);
+      await invoke("refresh_quests");
+    } else {
+      connDot.className = "status-dot amber";
+      connText.textContent = "Not Connected";
+      updateSmartGuide();
+      addLog("Discord is not connected yet. Click '↻ Restart' to connect.");
+    }
+  } catch (err) {
+    addLog(`Startup check error: ${err}`);
+  }
+});
+
+// --- GitHub Release Update Checker (Manual Update Only) ---
+let latestReleaseData = null;
+
+async function checkForGitHubUpdates() {
+  try {
+    const info = await invoke("check_github_update");
+    const verChip = document.getElementById("app-ver-chip");
+    if (verChip && info.currentVersion) {
+      verChip.textContent = `v${info.currentVersion}`;
+    }
+    if (info && info.updateAvailable) {
+      latestReleaseData = info;
+      const banner = document.getElementById("update-banner");
+      const textEl = document.getElementById("upd-text");
+      const topPill = document.getElementById("top-update-pill");
+      if (textEl) {
+        textEl.textContent = `New update v${info.latestVersion} is available (Current: v${info.currentVersion})`;
+      }
+      if (banner) banner.style.display = "flex";
+      if (topPill) {
+        topPill.style.display = "inline-block";
+        topPill.textContent = `⬆ v${info.latestVersion}`;
+      }
+      addLog(`GitHub update available: v${info.latestVersion} (manual update ready).`);
+    }
+  } catch (_) {}
+}
+
+document.getElementById("top-update-pill")?.addEventListener("click", () => {
+  const banner = document.getElementById("update-banner");
+  if (banner) banner.style.display = "flex";
+});
+
+document.getElementById("upd-github-btn")?.addEventListener("click", async () => {
+  const url = latestReleaseData?.releaseUrl || "https://github.com/Beluga00x/Discord-Quest-Runner/releases";
+  await invoke("install_manual_update", { downloadUrl: "", releaseUrl: url });
+});
+
+document.getElementById("upd-install-btn")?.addEventListener("click", async () => {
+  if (!latestReleaseData) return;
+  const btn = document.getElementById("upd-install-btn");
+  btn.disabled = true;
+  btn.textContent = "Downloading...";
+  addLog(`Downloading update v${latestReleaseData.latestVersion} from GitHub...`);
+  try {
+    await invoke("install_manual_update", {
+      downloadUrl: latestReleaseData.downloadUrl || "",
+      releaseUrl: latestReleaseData.releaseUrl
+    });
+  } catch (err) {
+    addLog(`Update error: ${err}`);
+    btn.disabled = false;
+    btn.textContent = "⬇ Update Now";
+  }
+});
+
+setTimeout(checkForGitHubUpdates, 1200);
+// --- Dedicated App Updates Panel & Manual Check ---
+const updatesPanel = document.getElementById("updates-panel");
+const manualCheckBtn = document.getElementById("manual-check-upd-btn");
+const manualInstallBtn = document.getElementById("manual-install-upd-btn");
+const manualOpenGhBtn = document.getElementById("manual-open-gh-btn");
+const updCardVer = document.getElementById("upd-card-ver");
+const updCardDesc = document.getElementById("upd-card-desc");
+const updNotesEl = document.getElementById("upd-release-notes");
+const updDotBadge = document.getElementById("upd-dot-badge");
+
+document.querySelectorAll(".side-tab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    if (btn.dataset.filter === "updates") {
+      questsGrid.style.display = "none";
+      if (updatesPanel) updatesPanel.style.display = "flex";
+    } else {
+      if (updatesPanel) updatesPanel.style.display = "none";
+      questsGrid.style.display = "grid";
+    }
+  });
+});
+
+async function runManualUpdateCheck(isUserClick) {
+  if (manualCheckBtn) {
+    manualCheckBtn.disabled = true;
+    manualCheckBtn.textContent = "Checking GitHub...";
+  }
+  if (isUserClick && updCardDesc) {
+    updCardDesc.textContent = "Checking Beluga00x/Discord-Quest-Runner on GitHub for new releases...";
+  }
+  try {
+    const info = await invoke("check_github_update");
+    if (updCardVer && info.currentVersion) {
+      updCardVer.textContent = `Current version: v${info.currentVersion} (GitHub: Beluga00x/Discord-Quest-Runner)`;
+    }
+    if (info && info.updateAvailable) {
+      latestReleaseData = info;
+      if (updDotBadge) updDotBadge.style.display = "inline";
+      if (updCardDesc) {
+        updCardDesc.innerHTML = `<strong style="color:#34d399;">New update v${escapeHtml(info.latestVersion)} is available!</strong> Click 'Install Update Now' to update manually.`;
+      }
+      if (manualInstallBtn) manualInstallBtn.style.display = "inline-block";
+      if (manualOpenGhBtn) manualOpenGhBtn.style.display = "inline-block";
+      if (updNotesEl && info.notes) {
+        updNotesEl.style.display = "block";
+        updNotesEl.textContent = info.notes;
+      }
+      if (isUserClick) addLog(`Update found: v${info.latestVersion} is available on GitHub!`);
+    } else {
+      if (updDotBadge) updDotBadge.style.display = "none";
+      if (manualInstallBtn) manualInstallBtn.style.display = "none";
+      if (manualOpenGhBtn) manualOpenGhBtn.style.display = "inline-block";
+      if (updCardDesc) {
+        updCardDesc.innerHTML = `<span style="color:#34d399;font-weight:600;">✓ You are running the latest version (v${escapeHtml(info.currentVersion)}).</span>`;
+      }
+      if (isUserClick) addLog(`Checked GitHub: v${info.currentVersion} is up to date.`);
+    }
+  } catch (err) {
+    if (updCardDesc) {
+      updCardDesc.textContent = `Could not reach GitHub Releases right now (${err}).`;
+    }
+    if (isUserClick) addLog(`Update check failed: ${err}`);
+  } finally {
+    if (manualCheckBtn) {
+      manualCheckBtn.disabled = false;
+      manualCheckBtn.textContent = "Check for Updates";
+    }
+  }
+}
+
+manualCheckBtn?.addEventListener("click", () => runManualUpdateCheck(true));
+
+manualInstallBtn?.addEventListener("click", async () => {
+  if (!latestReleaseData) return;
+  manualInstallBtn.disabled = true;
+  manualInstallBtn.textContent = "Downloading Update...";
+  addLog(`Downloading v${latestReleaseData.latestVersion} from GitHub...`);
+  try {
+    await invoke("install_manual_update", {
+      downloadUrl: latestReleaseData.downloadUrl || "",
+      releaseUrl: latestReleaseData.releaseUrl
+    });
+  } catch (err) {
+    addLog(`Update install error: ${err}`);
+    manualInstallBtn.disabled = false;
+    manualInstallBtn.textContent = "⬇ Install Update Now";
+  }
+});
+
+manualOpenGhBtn?.addEventListener("click", async () => {
+  const url = latestReleaseData?.releaseUrl || "https://github.com/Beluga00x/Discord-Quest-Runner/releases";
+  await invoke("install_manual_update", { downloadUrl: "", releaseUrl: url });
+});
+
+setTimeout(() => runManualUpdateCheck(false), 1500);
+// --- Real-Time GitHub Repository Live Sync (Polls every 25s with ETag) ---
+let lastKnownSha = null;
+
+async function syncGitHubLive() {
+  const pill = document.getElementById("gh-live-pill");
+  const connVal = document.getElementById("gh-conn-val");
+  const relVal = document.getElementById("gh-rel-val");
+  const commitVal = document.getElementById("gh-commit-val");
+  const syncTime = document.getElementById("gh-sync-time");
+
+  try {
+    const st = await invoke("get_github_live_status");
+    if (st && st.connected) {
+      if (pill) {
+        pill.classList.remove("offline");
+        pill.textContent = `● GitHub Live (${st.latestRelease})`;
+      }
+      if (connVal) {
+        connVal.style.color = "#34d399";
+        connVal.textContent = `● Connected (${st.repoName})`;
+      }
+      if (relVal) relVal.textContent = st.latestRelease;
+      if (commitVal) commitVal.textContent = `[${st.latestCommitSha}] ${st.latestCommitMsg}`;
+      if (syncTime) syncTime.textContent = new Date().toLocaleTimeString();
+
+      if (lastKnownSha && lastKnownSha !== st.latestCommitSha) {
+        addLog(`GitHub Live: New commit [${st.latestCommitSha}] detected on ${st.repoName}!`);
+        await runManualUpdateCheck(false);
+      }
+      lastKnownSha = st.latestCommitSha;
+    }
+  } catch (err) {
+    if (lastKnownSha) {
+      if (pill) {
+        pill.classList.remove("offline");
+        pill.textContent = "● GitHub Live (Cached)";
+      }
+      if (connVal) {
+        connVal.style.color = "#38bdf8";
+        connVal.textContent = "● Connected (Cached Sync)";
+      }
+    } else {
+      if (pill) {
+        pill.classList.add("offline");
+        pill.textContent = "● GitHub Offline";
+      }
+      if (connVal) {
+        connVal.style.color = "#fb7185";
+        connVal.textContent = "● Disconnected (Retrying...)";
+      }
+    }
+  }
+}
+
+setTimeout(syncGitHubLive, 1000);
+setInterval(() => {
+  syncGitHubLive();
+  runManualUpdateCheck(false);
+}, 25000);
+// --- Startup Auto-Check Update Popup Modal ---
+let updatePopupShownOnce = false;
+const updPopupModal = document.getElementById("update-popup-modal");
+
+function showUpdatePopup(info) {
+  if (!info || !info.updateAvailable || updatePopupShownOnce) return;
+  updatePopupShownOnce = true;
+  document.getElementById("upd-pop-title").textContent = `Update v${info.latestVersion} Available!`;
+  document.getElementById("upd-pop-desc").textContent = `A newer version (v${info.latestVersion}) is available on GitHub. You are currently on v${info.currentVersion}.`;
+  document.getElementById("upd-pop-notes").textContent = info.notes || "Bug fixes and improvements.";
+  if (updPopupModal) updPopupModal.classList.add("open");
+}
+
+document.getElementById("upd-pop-close")?.addEventListener("click", () => updPopupModal?.classList.remove("open"));
+document.getElementById("upd-pop-later")?.addEventListener("click", () => updPopupModal?.classList.remove("open"));
+document.getElementById("upd-pop-gh")?.addEventListener("click", async () => {
+  const url = latestReleaseData?.releaseUrl || "https://github.com/Beluga00x/Discord-Quest-Runner/releases";
+  await invoke("install_manual_update", { downloadUrl: "", releaseUrl: url });
+});
+document.getElementById("upd-pop-install")?.addEventListener("click", async () => {
+  if (!latestReleaseData) return;
+  const btn = document.getElementById("upd-pop-install");
+  btn.disabled = true;
+  btn.textContent = "Downloading...";
+  try {
+    await invoke("install_manual_update", {
+      downloadUrl: latestReleaseData.downloadUrl || "",
+      releaseUrl: latestReleaseData.releaseUrl
+    });
+  } catch (err) {
+    addLog(`Update error: ${err}`);
+    btn.disabled = false;
+    btn.textContent = "⬇ Install Update Now";
+  }
+});
+
+document.getElementById("top-update-pill")?.addEventListener("click", () => {
+  if (latestReleaseData && updPopupModal) {
+    updPopupModal.classList.add("open");
+  }
+});
+// Disable default WebView2 right-click context menu & browser shortcuts (keep input copy/paste working)
+document.addEventListener("contextmenu", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  e.preventDefault();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (
+    e.key === "F5" ||
+    (e.ctrlKey && ["r", "R", "p", "P", "s", "S", "u", "U"].includes(e.key)) ||
+    (e.ctrlKey && e.shiftKey && ["i", "I", "j", "J", "c", "C"].includes(e.key))
+  ) {
+    e.preventDefault();
+  }
+});
+document.getElementById("side-accept-btn")?.addEventListener("click", () => {
+  document.querySelectorAll(".side-tab").forEach(b => b.classList.remove("active"));
+  const availTab = document.querySelector('.side-tab[data-filter="available"]');
+  if (availTab) availTab.classList.add("active");
+  activeFilter = "available";
+  if (updatesPanel) updatesPanel.style.display = "none";
+  questsGrid.style.display = "grid";
+  renderQuests();
+});

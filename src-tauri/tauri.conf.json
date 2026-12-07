@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DiscordQuestRunner",
+  "version": "6.0.0",
+  "identifier": "com.beluga.discordquestrunner",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "NekoQuest — Discord Quest Automator",
+        "width": 1020,
+        "height": 680,
+        "minWidth": 880,
+        "minHeight": 580,
+        "resizable": true,
+        "backgroundColor": "#090a0f"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}
