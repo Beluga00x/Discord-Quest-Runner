@@ -1,7 +1,8 @@
-﻿const { invoke } = window.__TAURI__.core;
+const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const startBtn = document.getElementById("start-btn");
+const claimBtn = document.getElementById("claim-btn");
 const stopBtn = document.getElementById("stop-btn");
 const badgeEl = document.getElementById("status-badge");
 const questNameEl = document.getElementById("quest-name");
@@ -24,7 +25,7 @@ function setProgress(pct) {
 function setRunningState(running) {
   startBtn.disabled = running;
   stopBtn.disabled = !running;
-  startBtn.textContent = running ? "RUNNING..." : "START QUEST RUNNER";
+  startBtn.textContent = running ? "RUNNING..." : "START";
 }
 
 listen("quest-ui", (event) => {
@@ -46,7 +47,7 @@ listen("quest-ui", (event) => {
     case "RESTARTING":
       setBadge("RESTARTING", "restarting");
       startBtn.disabled = true;
-      startBtn.textContent = "RESTARTING DISCORD...";
+      startBtn.textContent = "RESTARTING...";
       break;
     case "READY":
       setBadge("READY", "ready");
@@ -59,7 +60,7 @@ listen("quest-ui", (event) => {
       break;
     case "EMPTY":
       setBadge("NO QUESTS", "idle");
-      questNameEl.textContent = "No Accepted Quests";
+      questNameEl.textContent = "No Active Quests";
       setProgress(0);
       setRunningState(false);
       break;
@@ -69,6 +70,11 @@ listen("quest-ui", (event) => {
       setProgress(100);
       setRunningState(false);
       break;
+    case "CLAIMED":
+      setBadge("CLAIMED", "ready");
+      claimBtn.disabled = false;
+      claimBtn.textContent = "CLAIM";
+      break;
     case "STOPPED":
       setBadge("STOPPED", "idle");
       questNameEl.textContent = "Stopped";
@@ -76,6 +82,8 @@ listen("quest-ui", (event) => {
       break;
     case "ERROR":
       setBadge("ERROR", "error");
+      claimBtn.disabled = false;
+      claimBtn.textContent = "CLAIM";
       setRunningState(false);
       break;
   }
@@ -94,6 +102,21 @@ startBtn.addEventListener("click", async () => {
   }
 });
 
+claimBtn.addEventListener("click", async () => {
+  claimBtn.disabled = true;
+  claimBtn.textContent = "CLAIMING...";
+  detailEl.textContent = "Checking completed quests to claim...";
+  try {
+    await invoke("claim_rewards");
+  } catch (err) {
+    setBadge("ERROR", "error");
+    detailEl.textContent = String(err);
+  } finally {
+    claimBtn.disabled = false;
+    claimBtn.textContent = "CLAIM";
+  }
+});
+
 stopBtn.addEventListener("click", async () => {
   detailEl.textContent = "Stopping active quests...";
   try {
@@ -108,7 +131,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     const res = await invoke("check_setup");
     if (res.ready) {
       setBadge("READY", "ready");
-      detailEl.textContent = "Ready. Accept your quests in Discord and click START.";
+      detailEl.textContent = "Ready. Accept quests in Discord & click START, or click CLAIM.";
     } else {
       setBadge("SETUP NEEDED", "restarting");
       detailEl.textContent = "Click START to configure & restart Discord automatically.";
