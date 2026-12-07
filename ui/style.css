@@ -1,4 +1,4 @@
-﻿* {
+* {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -148,7 +148,7 @@ body {
 
 .actions {
   display: flex;
-  gap: 10px;
+  gap: 8px;
 }
 
 .btn {
@@ -165,12 +165,12 @@ body {
 }
 
 .btn:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .btn-primary {
-  flex: 1;
+  flex: 1.4;
   background-color: #5865f2;
   color: #ffffff;
   font-size: 13px;
@@ -180,8 +180,19 @@ body {
   background-color: #4752c4;
 }
 
+.btn-claim {
+  flex: 1;
+  background-color: #23a55a;
+  color: #ffffff;
+  font-size: 12px;
+}
+
+.btn-claim:hover:not(:disabled) {
+  background-color: #1a8245;
+}
+
 .btn-danger {
-  width: 90px;
+  width: 78px;
   background-color: #da373c;
   color: #ffffff;
   font-size: 12px;
