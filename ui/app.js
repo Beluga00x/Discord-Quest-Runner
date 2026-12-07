@@ -900,19 +900,31 @@ card.querySelectorAll(".qc-btn.open-discord").forEach((btn) => {
   });
 });
 
-// --- BELUGA Next-Quest Live Progress & Status Sync Fix ---
-function belugaGetQuestProgress(q) {
-  if (!q) return { cur: 0, tgt: 0, pct: 0, done: false };
+// --- BELUGA Next-Quest Live Progress & Status Sync Fix (Preserves All Quest Fields) ---
+function belugaNormalizeQuestItem(q) {
+  if (!q || typeof q !== "object") return q;
   const curRaw = q.progress ?? q.seconds_done ?? q.current_seconds ?? q.current ?? q.user_progress?.progress ?? 0;
   const tgtRaw = q.target ?? q.seconds_needed ?? q.target_seconds ?? q.total ?? q.duration ?? 0;
   const cur = Math.max(0, Number(curRaw) || 0);
   const tgt = Math.max(0, Number(tgtRaw) || 0);
-  let pct = Number(q.percent ?? q.progress_percent ?? 0);
-  if (!pct && tgt > 0) {
-    pct = Math.min(100, Math.round((cur / tgt) * 100));
-  }
-  const done = Boolean(q.completed || q.is_completed || q.status === "completed" || pct >= 100 || (tgt > 0 && cur >= tgt));
-  return { cur: done && tgt > 0 ? tgt : cur, tgt, pct: done ? 100 : Math.min(99, pct), done };
+  const pctRaw = Number(q.percent ?? q.progress_percent ?? 0);
+  const computedPct = tgt > 0 ? Math.min(100, Math.round((cur / tgt) * 100)) : 0;
+  const pct = pctRaw > 0 ? pctRaw : computedPct;
+  const isDone = Boolean(
+    q.completed ||
+    q.is_completed ||
+    q.status === "completed" ||
+    pct >= 100 ||
+    (tgt > 0 && cur >= tgt)
+  );
+
+  return {
+    ...q,
+    progress: isDone && tgt > 0 ? tgt : cur,
+    target: tgt > 0 ? tgt : q.target,
+    percent: isDone ? 100 : Math.min(99, pct),
+    completed: isDone
+  };
 }
 
 async function belugaFetchFreshQuests() {
@@ -926,22 +938,12 @@ async function belugaFetchFreshQuests() {
 }
 
 function belugaApplyFreshQuestsToUi(list) {
-  if (!Array.isArray(list)) return;
-  allQuests = list.map((q) => {
-    const p = belugaGetQuestProgress(q);
-    return {
-      ...q,
-      progress: p.cur,
-      target: p.tgt || q.target,
-      percent: p.pct,
-      completed: p.done
-    };
-  });
+  if (!Array.isArray(list) || list.length === 0) return;
+  allQuests = list.map(belugaNormalizeQuestItem);
   if (typeof updateCounts === "function") updateCounts();
   if (typeof renderQuests === "function") renderQuests();
 }
 
-// Override auto-sync tick to always pull fresh Discord quest progress every 5s
 window.runAutoSyncTick = async function () {
   if (window.__belugaSyncBusy) return;
   if (typeof isConnected !== "undefined" && !isConnected) return;
@@ -950,7 +952,7 @@ window.runAutoSyncTick = async function () {
   window.__belugaSyncBusy = true;
   try {
     const fresh = await belugaFetchFreshQuests();
-    if (fresh) {
+    if (Array.isArray(fresh) && fresh.length > 0) {
       belugaApplyFreshQuestsToUi(fresh);
     }
   } catch (_) {
@@ -959,11 +961,10 @@ window.runAutoSyncTick = async function () {
   }
 };
 
-// Trigger an immediate fresh sync right after any Run / Start All click
 document.addEventListener("click", (e) => {
-  if (e.target.closest(".qc-btn.run, .qc-btn.resume, #start-all-btn, .start-all-btn")) {
+  if (e.target.closest(".qc-btn.run, .qc-btn.resume, #start-all-btn, .start-all-btn, #sync-btn, .sync-btn")) {
     setTimeout(() => {
       window.runAutoSyncTick?.();
-    }, 1200);
+    }, 1000);
   }
 }, false);
