@@ -861,3 +861,31 @@ document.getElementById("side-accept-btn")?.addEventListener("click", () => {
   questsGrid.style.display = "grid";
   renderQuests();
 });
+// --- BELUGA 5-Second Auto-Sync Loop ---
+let autoSyncInFlight = false;
+
+async function runAutoSyncTick() {
+  if (autoSyncInFlight) return;
+  if (typeof isConnected !== "undefined" && !isConnected) return;
+  if (document.hidden) return;
+
+  autoSyncInFlight = true;
+  try {
+    const quests = await invoke("fetch_quests");
+    if (Array.isArray(quests)) {
+      allQuests = quests;
+      updateCounts();
+      const activeEl = document.activeElement;
+      const typingOrClicking = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "BUTTON");
+      if (!typingOrClicking) {
+        renderQuests();
+      }
+    }
+  } catch (_) {
+    // Ignore transient poll errors during active quest execution
+  } finally {
+    autoSyncInFlight = false;
+  }
+}
+
+setInterval(runAutoSyncTick, 5000);
