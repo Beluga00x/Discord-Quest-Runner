@@ -305,6 +305,7 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
         let RunningGameStore = Object.values(wpRequire.c).find(x => x?.exports?.Ay?.getRunningGames)?.exports?.Ay;
         let ChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getAllThreadsForParent)?.exports?.A;
         let GuildChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getSFWDefaultChannel)?.exports?.A;
+        let ApplicationStreamingStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getStreamerActiveStreamMetadata)?.exports?.A;
         let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
         let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
 
@@ -314,7 +315,7 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
             return;
         }}
 
-        const supportedTasks = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "PLAY_ACTIVITY"];
+        const supportedTasks = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY"];
         const queue = [...QuestsStore.quests.values()].filter(q => {{
             if (TARGET_ID && String(q.id) !== TARGET_ID) return false;
             if (!TARGET_ID && !q.userStatus?.enrolledAt) return false;
@@ -400,7 +401,7 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
                         log: `Starting native Win32 process for ${{appName}} (ID: ${{appId}})...`
                     }});
 
-                    for (let w = 0; w < 12; w++) {{
+                    for (let w = 0; w < 24; w++) {{
                         if (window.__nativeGamePid || window.__studioCancelled) break;
                         await new Promise(r => setTimeout(r, 500));
                     }}
@@ -505,7 +506,74 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
                     }});
 
                     emitStudio({{ kind: "STOP_NATIVE_GAME", questId, log: `Stopped native process for ${{appName}}.` }});
-                    if (!window.__studioCancelled) {{
+                    if (!window.__studioCancelled && window.__studioRunToken === RUN_TOKEN) {{
+                        await claimReward(quest, questName);
+                    }}
+
+                }} else if (taskType === "STREAM_ON_DESKTOP") {{
+                    let restoreStreamStore = null;
+                    if (ApplicationStreamingStore) {{
+                        try {{
+                            const realFn = ApplicationStreamingStore.getStreamerActiveStreamMetadata;
+                            ApplicationStreamingStore.getStreamerActiveStreamMetadata = () => ({{
+                                id: appId,
+                                pid: Math.floor(Math.random() * 20000) + 4000,
+                                sourceName: null
+                            }});
+                            restoreStreamStore = () => {{
+                                ApplicationStreamingStore.getStreamerActiveStreamMetadata = realFn;
+                            }};
+                        }} catch (_) {{}}
+                    }}
+
+                    await new Promise((resolve) => {{
+                        let done = false;
+                        const cleanup = () => {{
+                            if (done) return;
+                            done = true;
+                            clearInterval(checkTimer);
+                            FluxDispatcher.unsubscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
+                            FluxDispatcher.unsubscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
+                            if (restoreStreamStore) {{
+                                try {{ restoreStreamStore(); }} catch (_) {{}}
+                            }}
+                            window.__studioActiveCleanup = null;
+                            resolve();
+                        }};
+                        window.__studioActiveCleanup = cleanup;
+
+                        const syncFromDiscord = (statusObj) => {{
+                            if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) {{ cleanup(); return; }}
+                            const live = QuestsStore.getQuest(quest.id);
+                            const serverVal = Math.max(readQuestSeconds(statusObj), readQuestSeconds(live?.userStatus));
+                            if (serverVal > secondsDone) {{
+                                secondsDone = serverVal;
+                            }}
+                            const isDone = secondsDone >= secondsNeeded || Boolean(live?.userStatus?.completedAt);
+                            emitStudio({{
+                                kind: "PROGRESS",
+                                questId,
+                                secondsDone: isDone ? secondsNeeded : secondsDone,
+                                remainingCount,
+                                completed: isDone,
+                                detail: isDone
+                                    ? `Completed ${{questName}}!`
+                                    : `Streaming ${{appName}} • Server synced: ${{secondsDone}}s / ${{secondsNeeded}}s`
+                            }});
+                            if (isDone) {{
+                                cleanup();
+                            }}
+                        }};
+
+                        const onHb = (d) => syncFromDiscord(d?.userStatus);
+                        const onStatus = (d) => syncFromDiscord(d?.user_status ?? d?.userStatus);
+                        FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
+                        FluxDispatcher.subscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
+
+                        const checkTimer = setInterval(() => syncFromDiscord(null), 2000);
+                    }});
+
+                    if (!window.__studioCancelled && window.__studioRunToken === RUN_TOKEN) {{
                         await claimReward(quest, questName);
                     }}
 
@@ -825,7 +893,7 @@ fn pick_win32_exe_from_app_obj(app_obj: &Value) -> Option<String> {
 async fn fetch_exe_online(app_id: &str, fallback_name: &str) -> String {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BELUGA/6.0")
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(4))
         .build()
         .unwrap_or_default();
 
@@ -1059,11 +1127,12 @@ async fn restart_discord_with_debug(app: AppHandle, state: State<'_, AppState>) 
 }
 
 #[tauri::command]
-async fn refresh_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn refresh_quests(app: AppHandle, state: State<'_, AppState>, silent: Option<bool>) -> Result<(), String> {
     let preferred = *state.active_port.lock().unwrap();
     let (port, ws_url) = find_ready_discord_ws(preferred)
         .await
         .ok_or_else(|| "Discord debug bridge not found. Click 'Restart'.".to_string())?;
+    let is_silent = silent.unwrap_or(false);
 
     for attempt in 0..15 {
         if let Ok(raw) = eval_and_get_str(&ws_url, SCRIPT_READ_QUESTS, false).await {
@@ -1079,7 +1148,7 @@ async fn refresh_quests(app: AppHandle, state: State<'_, AppState>) -> Result<()
                                 quests: Some(quests),
                                 connected: Some(true),
                                 port: Some(port),
-                                log: Some(format!("Synced {} quest(s) from Discord.", count)),
+                                log: if is_silent { None } else { Some(format!("Synced {} quest(s) from Discord.", count)) },
                                 quest_id: None, app_id: None, app_name: None, exe_path: None,
                                 proc_status: None, seconds_done: None, remaining_count: None, completed: None, claimed: None,
                                 running: None, state_label: None, detail: None, label: None,
@@ -1156,7 +1225,7 @@ async fn claim_rewards(
         },
     );
 
-    refresh_quests(app, state).await?;
+    refresh_quests(app, state, Some(false)).await?;
     Ok(())
 }
 
@@ -1169,7 +1238,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
         let _ = eval_and_get_str(
             &ws_url,
-            "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }} window.__studioCancelled = true;",
+            "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioRunnerActive = false; window.__studioCancelled = true;",
             false,
         )
         .await;
@@ -1225,14 +1294,7 @@ async fn run_quests(
 
     let _ = eval_and_get_str(
         &ws_url,
-        "window.__studioCancelled = true; window.__studioEventQueue = [];",
-        false,
-    )
-    .await;
-
-    let _ = eval_and_get_str(
-        &ws_url,
-        "window.__studioCancelled = true; window.__studioEventQueue = [];",
+        "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioCancelled = true; window.__studioEventQueue = [];",
         false,
     )
     .await;

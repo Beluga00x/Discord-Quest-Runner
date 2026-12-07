@@ -112,7 +112,7 @@ setInterval(() => {
   liveLastTickMs = now;
 
   // Never drift more than 55s ahead of last confirmed Discord server value
-  const ceiling = Math.max(0, liveTotalSec - 1);
+  const ceiling = Math.min(Math.max(0, liveTotalSec - 1), liveServerSec + 55);
   if (liveDisplaySec < ceiling) {
     liveDisplaySec = Math.min(ceiling, liveDisplaySec + delta);
     const pct = (liveDisplaySec / liveTotalSec) * 100;
@@ -160,8 +160,8 @@ function updateSmartGuide() {
   } else if (unclaimed.length > 0) {
     smartBanner.classList.add("ready");
     smartStepBadge.textContent = "CLAIM";
-    smartMsg.innerHTML = `<b>${unclaimed.length} quest(s)</b> finished! Click <b>Claim All</b> to collect your rewards.`;
-    smartActionSlot.innerHTML = `<button class="pill-btn mint sm" onclick="document.getElementById('claim-all-btn').click()">Claim All</button>`;
+    smartMsg.innerHTML = `<b>${unclaimed.length} quest(s)</b> finished! Claim your rewards in Discord or click <b>Claim All</b>.`;
+    smartActionSlot.innerHTML = `<button class="pill-btn mint sm" onclick="claimAllQuests()">Claim All</button>`;
   } else {
     smartBanner.classList.remove("ready");
     smartStepBadge.textContent = "STEP 2";
@@ -396,6 +396,16 @@ window.runSingleQuest = async (questId) => {
   }
 };
 
+window.claimAllQuests = async () => {
+  if (!(await ensureConnectedWithPermission())) return;
+  addLog("Checking completed quests to claim rewards...");
+  try {
+    await invoke("claim_rewards", { targetQuestId: null });
+  } catch (err) {
+    addLog(`Claim error: ${err}`);
+  }
+};
+
 window.claimSingleQuest = async (questId) => {
   if (!(await ensureConnectedWithPermission())) return;
   addLog(`Claiming reward for quest ${questId}...`);
@@ -430,7 +440,7 @@ listen("studio-event", (event) => {
 
   if (kind === "QUEST_LIST" && Array.isArray(data.quests)) {
     allQuests = data.quests.map(q => {
-      if (q.id === activeQuestId) q.isRunning = true;
+      if (q.id === activeQuestId) { q.isRunning = true; if (liveServerSec > (q.secondsDone || 0)) q.secondsDone = liveServerSec; }
       return q;
     });
     renderQuests();
@@ -539,15 +549,7 @@ refreshBtn.addEventListener("click", async () => {
   }
 });
 
-claimAllBtn.addEventListener("click", async () => {
-  if (!(await ensureConnectedWithPermission())) return;
-  addLog("Checking completed quests to claim rewards...");
-  try {
-    await invoke("claim_rewards", { targetQuestId: null });
-  } catch (err) {
-    addLog(`Claim error: ${err}`);
-  }
-});
+if (claimAllBtn) { claimAllBtn.addEventListener("click", () => window.claimAllQuests()); }
 
 restartDiscordBtn.addEventListener("click", () => {
   askRestartPermission(
@@ -565,7 +567,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v6.0 ready. Checking Discord connection...");
+  addLog("BELUGA v2.0.0 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
@@ -597,49 +599,16 @@ async function checkForGitHubUpdates() {
     }
     if (info && info.updateAvailable) {
       latestReleaseData = info;
-      const banner = document.getElementById("update-banner");
-      const textEl = document.getElementById("upd-text");
       const topPill = document.getElementById("top-update-pill");
-      if (textEl) {
-        textEl.textContent = `New update v${info.latestVersion} is available (Current: v${info.currentVersion})`;
-      }
-      if (banner) banner.style.display = "flex";
       if (topPill) {
         topPill.style.display = "inline-block";
         topPill.textContent = `⬆ v${info.latestVersion}`;
       }
+      showUpdatePopup(info);
       addLog(`GitHub update available: v${info.latestVersion} (manual update ready).`);
     }
   } catch (_) {}
 }
-
-document.getElementById("top-update-pill")?.addEventListener("click", () => {
-  const banner = document.getElementById("update-banner");
-  if (banner) banner.style.display = "flex";
-});
-
-document.getElementById("upd-github-btn")?.addEventListener("click", async () => {
-  const url = latestReleaseData?.releaseUrl || "https://github.com/Beluga00x/Discord-Quest-Runner/releases";
-  await invoke("install_manual_update", { downloadUrl: "", releaseUrl: url });
-});
-
-document.getElementById("upd-install-btn")?.addEventListener("click", async () => {
-  if (!latestReleaseData) return;
-  const btn = document.getElementById("upd-install-btn");
-  btn.disabled = true;
-  btn.textContent = "Downloading...";
-  addLog(`Downloading update v${latestReleaseData.latestVersion} from GitHub...`);
-  try {
-    await invoke("install_manual_update", {
-      downloadUrl: latestReleaseData.downloadUrl || "",
-      releaseUrl: latestReleaseData.releaseUrl
-    });
-  } catch (err) {
-    addLog(`Update error: ${err}`);
-    btn.disabled = false;
-    btn.textContent = "⬇ Update Now";
-  }
-});
 
 setTimeout(checkForGitHubUpdates, 1200);
 // --- Dedicated App Updates Panel & Manual Check ---
@@ -852,35 +821,17 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
   }
 });
-document.getElementById("side-accept-btn")?.addEventListener("click", () => {
-  document.querySelectorAll(".side-tab").forEach(b => b.classList.remove("active"));
-  const availTab = document.querySelector('.side-tab[data-filter="available"]');
-  if (availTab) availTab.classList.add("active");
-  activeFilter = "available";
-  if (updatesPanel) updatesPanel.style.display = "none";
-  questsGrid.style.display = "grid";
-  renderQuests();
-});
 // --- BELUGA 5-Second Auto-Sync Loop ---
 let autoSyncInFlight = false;
 
 async function runAutoSyncTick() {
   if (autoSyncInFlight) return;
-  if (typeof isConnected !== "undefined" && !isConnected) return;
+  if (!isDiscordConnected) return;
   if (document.hidden) return;
 
   autoSyncInFlight = true;
   try {
-    const quests = await invoke("fetch_quests");
-    if (Array.isArray(quests)) {
-      allQuests = quests;
-      updateCounts();
-      const activeEl = document.activeElement;
-      const typingOrClicking = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "BUTTON");
-      if (!typingOrClicking) {
-        renderQuests();
-      }
-    }
+    await invoke("refresh_quests", { silent: true });
   } catch (_) {
     // Ignore transient poll errors during active quest execution
   } finally {
@@ -889,82 +840,3 @@ async function runAutoSyncTick() {
 }
 
 setInterval(runAutoSyncTick, 5000);
-card.querySelectorAll(".qc-btn.open-discord").forEach((btn) => {
-  btn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    try {
-      await invoke("open_discord_quests", { questId: btn.dataset.id || "" });
-    } catch (_) {
-      addLog("Open Discord -> Discover -> Quests to accept or claim (Captcha/verification handled in Discord).");
-    }
-  });
-});
-
-// --- BELUGA Next-Quest Live Progress & Status Sync Fix (Preserves All Quest Fields) ---
-function belugaNormalizeQuestItem(q) {
-  if (!q || typeof q !== "object") return q;
-  const curRaw = q.progress ?? q.seconds_done ?? q.current_seconds ?? q.current ?? q.user_progress?.progress ?? 0;
-  const tgtRaw = q.target ?? q.seconds_needed ?? q.target_seconds ?? q.total ?? q.duration ?? 0;
-  const cur = Math.max(0, Number(curRaw) || 0);
-  const tgt = Math.max(0, Number(tgtRaw) || 0);
-  const pctRaw = Number(q.percent ?? q.progress_percent ?? 0);
-  const computedPct = tgt > 0 ? Math.min(100, Math.round((cur / tgt) * 100)) : 0;
-  const pct = pctRaw > 0 ? pctRaw : computedPct;
-  const isDone = Boolean(
-    q.completed ||
-    q.is_completed ||
-    q.status === "completed" ||
-    pct >= 100 ||
-    (tgt > 0 && cur >= tgt)
-  );
-
-  return {
-    ...q,
-    progress: isDone && tgt > 0 ? tgt : cur,
-    target: tgt > 0 ? tgt : q.target,
-    percent: isDone ? 100 : Math.min(99, pct),
-    completed: isDone
-  };
-}
-
-async function belugaFetchFreshQuests() {
-  for (const syncCmd of ["sync_quests", "refresh_quests"]) {
-    try {
-      await invoke(syncCmd);
-    } catch (_) {}
-  }
-  const list = await invoke("fetch_quests");
-  return Array.isArray(list) ? list : null;
-}
-
-function belugaApplyFreshQuestsToUi(list) {
-  if (!Array.isArray(list) || list.length === 0) return;
-  allQuests = list.map(belugaNormalizeQuestItem);
-  if (typeof updateCounts === "function") updateCounts();
-  if (typeof renderQuests === "function") renderQuests();
-}
-
-window.runAutoSyncTick = async function () {
-  if (window.__belugaSyncBusy) return;
-  if (typeof isConnected !== "undefined" && !isConnected) return;
-  if (document.hidden) return;
-
-  window.__belugaSyncBusy = true;
-  try {
-    const fresh = await belugaFetchFreshQuests();
-    if (Array.isArray(fresh) && fresh.length > 0) {
-      belugaApplyFreshQuestsToUi(fresh);
-    }
-  } catch (_) {
-  } finally {
-    window.__belugaSyncBusy = false;
-  }
-};
-
-document.addEventListener("click", (e) => {
-  if (e.target.closest(".qc-btn.run, .qc-btn.resume, #start-all-btn, .start-all-btn, #sync-btn, .sync-btn")) {
-    setTimeout(() => {
-      window.runAutoSyncTick?.();
-    }, 1000);
-  }
-}, false);
