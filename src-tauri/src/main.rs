@@ -497,8 +497,17 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
                             }}
                         }};
 
-                        const onHb = (d) => syncFromDiscord(d?.userStatus);
-                        const onStatus = (d) => syncFromDiscord(d?.user_status ?? d?.userStatus);
+                        const onHb = (d) => {{
+                            const hbId = d?.questId ?? d?.quest_id ?? d?.userStatus?.quest_id ?? d?.userStatus?.questId;
+                            if (hbId && String(hbId) !== questId) return;
+                            syncFromDiscord(d?.userStatus);
+                        }};
+                        const onStatus = (d) => {{
+                            const st = d?.user_status ?? d?.userStatus;
+                            const stId = st?.quest_id ?? st?.questId ?? d?.questId;
+                            if (stId && String(stId) !== questId) return;
+                            syncFromDiscord(st);
+                        }};
                         FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
                         FluxDispatcher.subscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
 
@@ -565,8 +574,17 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
                             }}
                         }};
 
-                        const onHb = (d) => syncFromDiscord(d?.userStatus);
-                        const onStatus = (d) => syncFromDiscord(d?.user_status ?? d?.userStatus);
+                        const onHb = (d) => {{
+                            const hbId = d?.questId ?? d?.quest_id ?? d?.userStatus?.quest_id ?? d?.userStatus?.questId;
+                            if (hbId && String(hbId) !== questId) return;
+                            syncFromDiscord(d?.userStatus);
+                        }};
+                        const onStatus = (d) => {{
+                            const st = d?.user_status ?? d?.userStatus;
+                            const stId = st?.quest_id ?? st?.questId ?? d?.questId;
+                            if (stId && String(stId) !== questId) return;
+                            syncFromDiscord(st);
+                        }};
                         FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
                         FluxDispatcher.subscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
 

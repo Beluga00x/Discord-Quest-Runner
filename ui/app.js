@@ -109,8 +109,11 @@ function setHeroProgress(pct, doneSec, totalSec, serverSec) {
 setInterval(() => {
   if (!activeQuestId || liveTotalSec <= 0) return;
   const now = Date.now();
-  const delta = (now - liveLastTickMs) / 1000;
+  const delta = Math.max(0, Math.min(5, (now - liveLastTickMs) / 1000));
   liveLastTickMs = now;
+
+  const q = allQuests.find(x => x.id === activeQuestId);
+  if (!q || !q.isRunning || q.completed) return;
 
   // Never drift more than 55s ahead of last confirmed Discord server value
   const ceiling = Math.min(Math.max(0, liveTotalSec - 1), liveServerSec + 55);
@@ -119,14 +122,11 @@ setInterval(() => {
     const pct = (liveDisplaySec / liveTotalSec) * 100;
     setHeroProgress(pct, liveDisplaySec, liveTotalSec, liveServerSec);
 
-    const q = allQuests.find(x => x.id === activeQuestId);
-    if (q && q.isRunning) {
-      q.secondsDone = liveDisplaySec;
-      const fillEl = document.getElementById(`q-fill-${q.id}`);
-      const metaEl = document.getElementById(`q-meta-${q.id}`);
-      if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
-      if (metaEl) metaEl.innerHTML = `<span>${fmtTime(liveDisplaySec)} / ${fmtTime(liveTotalSec)}</span><strong>${Math.round(pct)}%</strong>`;
-    }
+    q.secondsDone = liveDisplaySec;
+    const fillEl = document.getElementById(`q-fill-${q.id}`);
+    const metaEl = document.getElementById(`q-meta-${q.id}`);
+    if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+    if (metaEl) metaEl.innerHTML = `<span>${fmtTime(liveDisplaySec)} / ${fmtTime(liveTotalSec)}</span><strong>${Math.round(pct)}%</strong>`;
   }
 }, 1000);
 
@@ -216,7 +216,7 @@ window.openQuestDetails = (questId) => {
   document.getElementById("det-desc").textContent = q.description || `Complete the ${taskLabel(q.taskType)} objective for ${q.appName} to earn ${q.rewardName}.`;
   document.getElementById("det-reward").textContent = q.rewardName || "Discord Reward";
   document.getElementById("det-appid").textContent = `${q.appName} (ID: ${q.appId || "N/A"})`;
-  document.getElementById("det-progress").textContent = `${fmtTime(q.secondsDone)} / ${fmtTime(q.secondsNeeded)} (${pct.toFixed(1)}%)`;
+  document.getElementById("det-progress").textContent = `${fmtTime(shownVal)} / ${fmtTime(q.secondsNeeded)} (${pct.toFixed(1)}%)`;
   document.getElementById("det-expires").textContent = q.expiresLabel || "Active";
   document.getElementById("det-status").textContent = q.claimed
     ? "Reward Claimed ✓"
@@ -413,10 +413,14 @@ window.runSingleQuest = async (questId) => {
   } catch (err) {
     isRunnerActive = false;
     activeQuestId = null;
+    liveServerSec = 0;
+    liveDisplaySec = 0;
+    liveTotalSec = 0;
+    if (q) q.isRunning = false;
     runAllBtn.disabled = false;
     runAllBtn.textContent = "▶ Start All";
     stopAllBtn.disabled = true;
-    updateSmartGuide();
+    renderQuests();
     addLog(`Run error: ${err}`);
   }
 };
@@ -465,45 +469,89 @@ listen("studio-event", (event) => {
 
   if (kind === "QUEST_LIST" && Array.isArray(data.quests)) {
     allQuests = data.quests.map(q => {
-      if (q.id === activeQuestId) { q.isRunning = true; if (liveServerSec > (q.secondsDone || 0)) q.secondsDone = liveServerSec; }
+      if (q.id === activeQuestId && !q.completed) {
+        q.isRunning = true;
+        const serverDone = q.secondsDone || 0;
+        if (serverDone > liveServerSec) {
+          liveServerSec = serverDone;
+          if (serverDone > liveDisplaySec) liveDisplaySec = serverDone;
+        } else if (liveServerSec > serverDone) {
+          q.secondsDone = liveServerSec;
+        }
+      }
       return q;
     });
     renderQuests();
   } else if (kind === "PROGRESS") {
     const q = allQuests.find(x => x.id === data.questId);
     if (q) {
-      if (typeof data.secondsDone === "number") {
-        q.secondsDone = data.secondsDone;
-        liveServerSec = data.secondsDone;
-        if (data.secondsDone > liveDisplaySec || data.completed) {
-          liveDisplaySec = data.secondsDone;
-        }
-        liveLastTickMs = Date.now();
-      }
-      if (data.completed) {
-        q.completed = true;
-        q.isRunning = false;
-        if (activeQuestId === q.id) activeQuestId = null;
-      } else {
-        q.isRunning = true;
-        activeQuestId = q.id;
-        liveTotalSec = q.secondsNeeded;
-      }
-      if (data.claimed) {
-        q.claimed = true;
-        q.completed = true;
-        q.isRunning = false;
-      }
+      const incomingSec = typeof data.secondsDone === "number" ? data.secondsDone : null;
+      const isCompletionEvent = Boolean(data.completed || data.claimed);
 
-      const shownSec = data.completed ? q.secondsNeeded : Math.max(q.secondsDone, liveDisplaySec);
-      const pct = q.secondsNeeded > 0 ? (shownSec / q.secondsNeeded) * 100 : 100;
-      heroTitle.textContent = q.questName;
-      if (data.detail) heroSub.textContent = data.detail;
-      if (typeof data.remainingCount === "number") {
-        heroQueue.textContent = `Queue: ${data.remainingCount}`;
+      if (isCompletionEvent) {
+        if (incomingSec !== null) {
+          q.secondsDone = incomingSec;
+        } else if (q.secondsNeeded > 0) {
+          q.secondsDone = q.secondsNeeded;
+        }
+        q.completed = true;
+        q.isRunning = false;
+        if (data.claimed) {
+          q.claimed = true;
+        }
+        if (activeQuestId === q.id) {
+          activeQuestId = null;
+          liveServerSec = 0;
+          liveDisplaySec = 0;
+          liveTotalSec = 0;
+        }
+
+        const totalSec = q.secondsNeeded || 0;
+        const doneSec = totalSec > 0 ? totalSec : (q.secondsDone || 0);
+        const pct = totalSec > 0 ? Math.min(100, (doneSec / totalSec) * 100) : 100;
+        heroTitle.textContent = q.questName;
+        if (data.detail) heroSub.textContent = data.detail;
+        if (typeof data.remainingCount === "number") {
+          heroQueue.textContent = `Queue: ${data.remainingCount}`;
+        }
+        setHeroProgress(pct, doneSec, totalSec, doneSec);
+        renderQuests();
+      } else {
+        const isSwitchingQuest = activeQuestId !== q.id;
+        if (isSwitchingQuest) {
+          allQuests.forEach(item => {
+            item.isRunning = item.id === q.id;
+          });
+          activeQuestId = q.id;
+          const startSec = incomingSec !== null ? incomingSec : (q.secondsDone || 0);
+          q.secondsDone = startSec;
+          liveServerSec = startSec;
+          liveDisplaySec = startSec;
+          liveTotalSec = q.secondsNeeded || 0;
+          liveLastTickMs = Date.now();
+        } else {
+          q.isRunning = true;
+          liveTotalSec = q.secondsNeeded || 0;
+          if (incomingSec !== null) {
+            q.secondsDone = incomingSec;
+            liveServerSec = incomingSec;
+            if (incomingSec > liveDisplaySec) {
+              liveDisplaySec = incomingSec;
+            }
+            liveLastTickMs = Date.now();
+          }
+        }
+
+        const shownSec = Math.max(q.secondsDone || 0, liveDisplaySec);
+        const pct = q.secondsNeeded > 0 ? Math.min(100, (shownSec / q.secondsNeeded) * 100) : 0;
+        heroTitle.textContent = q.questName;
+        if (data.detail) heroSub.textContent = data.detail;
+        if (typeof data.remainingCount === "number") {
+          heroQueue.textContent = `Queue: ${data.remainingCount}`;
+        }
+        setHeroProgress(pct, shownSec, q.secondsNeeded, liveServerSec);
+        renderQuests();
       }
-      setHeroProgress(pct, shownSec, q.secondsNeeded, liveServerSec);
-      renderQuests();
     }
   } else if (kind === "STATE") {
     const running = Boolean(data.running);
@@ -519,6 +567,9 @@ listen("studio-event", (event) => {
     if (data.detail) heroSub.textContent = data.detail;
     if (!running) {
       activeQuestId = null;
+      liveServerSec = 0;
+      liveDisplaySec = 0;
+      liveTotalSec = 0;
       allQuests.forEach(q => q.isRunning = false);
       renderQuests();
     } else {
@@ -553,6 +604,11 @@ runAllBtn.addEventListener("click", async () => {
     return;
   }
   isRunnerActive = true;
+  activeQuestId = null;
+  liveServerSec = 0;
+  liveDisplaySec = 0;
+  liveTotalSec = 0;
+  setHeroProgress(0, 0, 0, 0);
   stopAllBtn.disabled = false;
   heroState.textContent = "STARTING";
   heroState.className = "live-tag running";
@@ -577,6 +633,8 @@ runAllBtn.addEventListener("click", async () => {
 stopAllBtn.addEventListener("click", async () => {
   isRunnerActive = false;
   activeQuestId = null;
+  liveServerSec = 0;
+  liveDisplaySec = 0;
   liveTotalSec = 0;
   runAllBtn.disabled = false;
   runAllBtn.textContent = "▶ Start All";
