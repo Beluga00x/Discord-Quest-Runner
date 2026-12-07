@@ -147,7 +147,7 @@ function updateSmartGuide() {
   if (!isDiscordConnected) {
     smartBanner.classList.remove("ready");
     smartStepBadge.textContent = "STEP 1";
-    smartMsg.innerHTML = "Connect to Discord first so NekoQuest can sync your quests (asks permission before restarting).";
+    smartMsg.innerHTML = "Connect to Discord first so BELUGA can sync your quests (asks permission before restarting).";
     smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="document.getElementById('restart-discord-btn').click()">↻ Connect Discord</button>`;
     return;
   }
@@ -347,7 +347,7 @@ async function ensureConnectedWithPermission() {
   return new Promise((resolve) => {
     askRestartPermission(
       "Permission to Restart Discord",
-      "Discord is not connected yet. Would you like NekoQuest to restart Discord now with its local debug bridge so your quests can sync and run?",
+      "Discord is not connected yet. Would you like BELUGA to restart Discord now with its local debug bridge so your quests can sync and run?",
       async () => {
         try {
           await invoke("restart_discord_with_debug");
@@ -552,7 +552,7 @@ claimAllBtn.addEventListener("click", async () => {
 restartDiscordBtn.addEventListener("click", () => {
   askRestartPermission(
     "Permission to Restart Discord",
-    "Are you sure you want to close and restart Discord now so NekoQuest can connect to it?",
+    "Are you sure you want to close and restart Discord now so BELUGA can connect to it?",
     async () => {
       try {
         await invoke("restart_discord_with_debug");
@@ -565,7 +565,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("NekoQuest v6.0 ready. Checking Discord connection...");
+  addLog("BELUGA v6.0 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;

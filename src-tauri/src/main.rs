@@ -824,7 +824,7 @@ fn pick_win32_exe_from_app_obj(app_obj: &Value) -> Option<String> {
 
 async fn fetch_exe_online(app_id: &str, fallback_name: &str) -> String {
     let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) NekoQuest/6.0")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BELUGA/6.0")
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_default();
@@ -878,7 +878,7 @@ fn spawn_silent_native_game(app_id: &str, rel_exe: &str) -> Result<(Child, PathB
     }
 
     let base_temp = std::env::temp_dir()
-        .join("NekoQuestNative").join(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()))
+        .join("BELUGANative").join(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()))
         .join(app_id);
     let target_exe = base_temp.join(&clean_rel);
 
@@ -1436,7 +1436,7 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
 async fn check_github_update() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
-        .user_agent("NekoQuest-Updater/6.0")
+        .user_agent("BELUGA-Updater/6.0")
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1505,7 +1505,7 @@ async fn install_manual_update(app: AppHandle, download_url: String, release_url
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("NekoQuest-Updater/6.0")
+        .user_agent("BELUGA-Updater/6.0")
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1558,7 +1558,7 @@ struct GitHubLiveStatus {
 #[tauri::command]
 async fn get_github_live_status(state: State<'_, AppState>) -> Result<GitHubLiveStatus, String> {
     let client = reqwest::Client::builder()
-        .user_agent("NekoQuest-LiveSync/6.1")
+        .user_agent("BELUGA-LiveSync/6.1")
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
