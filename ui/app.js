@@ -889,3 +889,13 @@ async function runAutoSyncTick() {
 }
 
 setInterval(runAutoSyncTick, 5000);
+card.querySelectorAll(".qc-btn.open-discord").forEach((btn) => {
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    try {
+      await invoke("open_discord_quests", { questId: btn.dataset.id || "" });
+    } catch (_) {
+      addLog("Open Discord -> Discover -> Quests to accept or claim (Captcha/verification handled in Discord).");
+    }
+  });
+});
