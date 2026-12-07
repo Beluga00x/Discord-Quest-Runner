@@ -33,16 +33,6 @@
 
 ---
 
-## ✨ What Makes NekoQuest Different
-
-* **Silent Win32 Game Process Runner:** Spawns clean native Windows background processes (`HWND`) matched to each quest's Discord Application ID so Discord detects active gameplay natively.
-* **Smart Queue & Pause/Resume Control:** Runs accepted quests sequentially, reads existing quest progress from Discord, and lets you pause or resume without breaking active sessions.
-* **Auto-Claim & Interactive Fallback:** Automatically claims rewards when **Auto-Claim** is active, or opens the quest view in Discord when manual confirmation (like Captcha or platform choice) is needed.
-* **Live GitHub Telemetry & Manual Updates:** Syncs with `Beluga00x/Discord-Quest-Runner` in real time using `ETag` caching and pops up when a newer release drops — letting you install updates manually on your own terms.
-* **Controlled Discord Debug Bridge:** Prompts for your permission before restarting Discord with local debug port access.
-
----
-
 ## 🎮 How to Use
 
 1. **Launch NekoQuest:** Open `discord-quest-runner.exe` (or `DiscordQuestRunner.exe`).
@@ -53,3 +43,15 @@
 6. **Stay Up to Date:** Watch for the release popup on startup or open **App Updates** in the left sidebar to inspect live repo status and trigger a manual update.
 
 ---
+
+---
+
+## ✨ What Makes NekoQuest Different
+
+* **Silent Win32 Game Process Runner:** Spawns clean native Windows background processes (`HWND`) matched to each quest's Discord Application ID so Discord detects active gameplay natively.
+* **Smart Queue & Pause/Resume Control:** Runs accepted quests sequentially, reads existing quest progress from Discord, and lets you pause or resume without breaking active sessions.
+* **Auto-Claim & Interactive Fallback:** Automatically claims rewards when **Auto-Claim** is active, or opens the quest view in Discord when manual confirmation (like Captcha or platform choice) is needed.
+* **Live GitHub Telemetry & Manual Updates:** Syncs with `Beluga00x/Discord-Quest-Runner` in real time using `ETag` caching and pops up when a newer release drops — letting you install updates manually on your own terms.
+* **Controlled Discord Debug Bridge:** Prompts for your permission before restarting Discord with local debug port access.
+
+
