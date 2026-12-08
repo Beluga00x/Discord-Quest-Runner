@@ -1306,25 +1306,48 @@ async fn refresh_quests(app: AppHandle, state: State<'_, AppState>, silent: Opti
 #[tauri::command]
 async fn open_quest_in_discord(state: State<'_, AppState>, quest_id: String) -> Result<(), String> {
     let preferred = *state.active_port.lock().unwrap();
-    let (_, ws_url) = find_ready_discord_ws(preferred)
-        .await
-        .ok_or_else(|| "Discord is not connected.".to_string())?;
+    let clean_id: String = quest_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
 
-    let clean_id = quest_id.replace('"', "");
-    let expr = format!(
-        r#"(() => {{
-            try {{
-                delete window.$;
-                let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {{}}, r => r]);
-                webpackChunkdiscord_app.pop();
-                let Dispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
-                if (Dispatcher) Dispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: "{}" }});
-                window.location.hash = "\x23/quests/{}";
-            }} catch (_) {{}}
-        }})()"#,
-        clean_id, clean_id
-    );
-    let _ = eval_and_get_str(&ws_url, &expr, false).await;
+    if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
+        let expr = if clean_id.is_empty() {
+            r#"(() => {
+                try {
+                    window.location.hash = "\x23/quests";
+                } catch (_) {}
+            })()"#
+                .to_string()
+        } else {
+            format!(
+                r#"(() => {{
+                    try {{
+                        delete window.$;
+                        let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {{}}, r => r]);
+                        webpackChunkdiscord_app.pop();
+                        let Dispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
+                        if (Dispatcher) Dispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: "{}" }});
+                        window.location.hash = "\x23/quests/{}";
+                    }} catch (_) {{}}
+                }})()"#,
+                clean_id, clean_id
+            )
+        };
+        let _ = eval_and_get_str(&ws_url, &expr, false).await;
+    }
+
+    // Bring Discord window to foreground and load the quest/claim view
+    let deep_link = if clean_id.is_empty() {
+        "discord://-/quests".to_string()
+    } else {
+        format!("discord://-/quests/{}", clean_id)
+    };
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", &deep_link])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+
     Ok(())
 }
 
@@ -1912,6 +1935,38 @@ async fn check_github_update() -> Result<UpdateInfo, String> {
     })
 }
 
+fn update_temp_paths(current_exe: &Path) -> (PathBuf, PathBuf) {
+    let parent_dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
+    let stem = current_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DiscordQuestRunner");
+    (
+        parent_dir.join(format!("{}_new.exe", stem)),
+        parent_dir.join(format!("{}_old.exe", stem)),
+    )
+}
+
+fn cleanup_old_update_files() {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let (new_exe, old_exe) = update_temp_paths(&current_exe);
+    let _ = fs::remove_file(&new_exe);
+    if old_exe.exists() && fs::remove_file(&old_exe).is_err() {
+        // Retry briefly in case the previous process is still exiting
+        std::thread::spawn(move || {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(400));
+                if fs::remove_file(&old_exe).is_ok() || !old_exe.exists() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 #[tauri::command]
 async fn install_manual_update(app: AppHandle, download_url: String, release_url: String) -> Result<(), String> {
     if download_url.is_empty() {
@@ -1935,9 +1990,7 @@ async fn install_manual_update(app: AppHandle, download_url: String, release_url
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
 
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let parent_dir = current_exe.parent().ok_or("Invalid exe path")?;
-    let new_exe = parent_dir.join("DiscordQuestRunner_new.exe");
-    let old_exe = parent_dir.join("DiscordQuestRunner_old.exe");
+    let (new_exe, old_exe) = update_temp_paths(&current_exe);
 
     let _ = fs::remove_file(&old_exe);
     fs::write(&new_exe, &bytes).map_err(|e| format!("Failed to write update: {}", e))?;
@@ -2080,6 +2133,8 @@ async fn get_github_live_status(state: State<'_, AppState>) -> Result<GitHubLive
 }
 
 fn main() {
+    cleanup_old_update_files();
+
     tauri::Builder::default()
         .manage(AppState {
             dummy_proc: Mutex::new(None),

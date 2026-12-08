@@ -585,21 +585,24 @@ window.runSingleQuest = async (questId) => {
 
 window.claimAllQuests = async () => {
   if (!(await ensureConnectedWithPermission())) return;
-  addLog("Checking completed quests to claim rewards...");
+  const firstUnclaimed = allQuests.find(q => q.completed && !q.claimed);
+  const questId = firstUnclaimed ? firstUnclaimed.id : "";
+  addLog("Opening Discord to claim completed quest rewards (captcha verification required in Discord)...");
   try {
-    await invoke("claim_rewards", { targetQuestId: null });
+    await invoke("open_quest_in_discord", { questId });
   } catch (err) {
-    addLog(`Claim error: ${err}`);
+    addLog(`Open Discord error: ${err}`);
   }
 };
 
 window.claimSingleQuest = async (questId) => {
   if (!(await ensureConnectedWithPermission())) return;
-  addLog(`Claiming reward for quest ${questId}...`);
+  const q = allQuests.find(x => x.id === questId);
+  addLog(`Opening ${q ? q.questName : questId} in Discord to claim reward...`);
   try {
-    await invoke("claim_rewards", { targetQuestId: questId });
+    await invoke("open_quest_in_discord", { questId });
   } catch (err) {
-    addLog(`Claim error: ${err}`);
+    addLog(`Open Discord error: ${err}`);
   }
 };
 
@@ -738,6 +741,12 @@ listen("studio-event", (event) => {
       liveDisplaySec = 0;
       liveTotalSec = 0;
       allQuests.forEach(q => q.isRunning = false);
+      heroTitle.textContent = "No quest running right now";
+      if (heroNativeExe) heroNativeExe.textContent = "Ready";
+      if (!data.detail) {
+        heroSub.innerHTML = "Click <b>▶ Start All</b> above (or <b>▶ Run / Resume</b> on any quest card) to complete quests automatically.";
+      }
+      setHeroProgress(0, 0, 0, 0);
       renderQuests();
     } else {
       updateSmartGuide();
@@ -850,7 +859,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.0.4 ready. Checking Discord connection...");
+  addLog("BELUGA v2.0.5 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
