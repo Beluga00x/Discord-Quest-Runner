@@ -853,8 +853,9 @@ manualOpenGhBtn?.addEventListener("click", async () => {
 });
 
 setTimeout(() => runManualUpdateCheck(false), 1500);
-// --- Real-Time GitHub Repository Live Sync (Polls every 25s with ETag) ---
+// --- Real-Time GitHub Repository Live Sync (Polls every 2m with quick retry on startup) ---
 let lastKnownSha = null;
+let ghRetryCount = 0;
 
 async function syncGitHubLive() {
   const pill = document.getElementById("gh-live-pill");
@@ -866,6 +867,7 @@ async function syncGitHubLive() {
   try {
     const st = await invoke("get_github_live_status");
     if (st && st.connected) {
+      ghRetryCount = 0;
       if (pill) {
         pill.classList.remove("offline");
         pill.textContent = `● GitHub Live (${st.latestRelease})`;
@@ -903,6 +905,10 @@ async function syncGitHubLive() {
         connVal.style.color = "#fb7185";
         connVal.textContent = "● Disconnected (Retrying...)";
       }
+      if (ghRetryCount < 3) {
+        ghRetryCount += 1;
+        setTimeout(syncGitHubLive, 5000);
+      }
     }
   }
 }
@@ -911,7 +917,7 @@ setTimeout(syncGitHubLive, 1000);
 setInterval(() => {
   syncGitHubLive();
   runManualUpdateCheck(false);
-}, 25000);
+}, 120000);
 // --- Startup Auto-Check Update Popup Modal ---
 let updatePopupShownOnce = false;
 const updPopupModal = document.getElementById("update-popup-modal");

@@ -1730,65 +1730,138 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
     )
 }
 
+async fn fetch_latest_release_via_redirect(client: &reqwest::Client) -> Option<(String, String)> {
+    let resp = client
+        .get("https://github.com/Beluga00x/Discord-Quest-Runner/releases/latest")
+        .send()
+        .await
+        .ok()?;
+    let final_url = resp.url().as_str().to_string();
+    let tag = final_url.rsplit("/releases/tag/").next()?.trim();
+    if tag.is_empty() || final_url == "https://github.com/Beluga00x/Discord-Quest-Runner/releases" {
+        return None;
+    }
+    Some((tag.to_string(), final_url))
+}
+
+async fn fetch_latest_commit_via_atom(client: &reqwest::Client) -> Option<(String, String)> {
+    let body = client
+        .get("https://github.com/Beluga00x/Discord-Quest-Runner/commits/main.atom")
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+
+    let entry_start = body.find("<entry>")?;
+    let entry = &body[entry_start..];
+    let sha = entry
+        .split("Grit::Commit/")
+        .nth(1)
+        .map(|s| s.chars().take_while(|c| c.is_ascii_hexdigit()).take(7).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "main".to_string());
+
+    let msg = entry
+        .split("<title>")
+        .nth(1)
+        .and_then(|s| s.split("</title>").next())
+        .map(|s| {
+            s.trim()
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .chars()
+                .take(70)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Connected to repository".to_string());
+
+    Some((sha, msg))
+}
+
 #[tauri::command]
 async fn check_github_update() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
         .user_agent("BELUGA-Updater/6.0")
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
 
     let api_url = "https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/releases/latest";
-    let resp = client.get(api_url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Ok(UpdateInfo {
-            update_available: false,
-            current_version: current.clone(),
-            latest_version: current,
-            release_url: "https://github.com/Beluga00x/Discord-Quest-Runner/releases".into(),
-            download_url: String::new(),
-            notes: String::new(),
-        });
-    }
+    if let Ok(resp) = client.get(api_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(data) = resp.json::<Value>().await {
+                let tag = data.get("tag_name").and_then(|v| v.as_str()).unwrap_or(&current);
+                let latest_clean = tag.trim().trim_start_matches('v').trim_start_matches('V').to_string();
+                let release_url = data
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("https://github.com/Beluga00x/Discord-Quest-Runner/releases")
+                    .to_string();
+                let notes = data
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("New update available on GitHub.")
+                    .chars()
+                    .take(220)
+                    .collect::<String>();
 
-    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let tag = data.get("tag_name").and_then(|v| v.as_str()).unwrap_or(&current);
-    let latest_clean = tag.trim().trim_start_matches('v').trim_start_matches('V').to_string();
-    let release_url = data
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/Beluga00x/Discord-Quest-Runner/releases")
-        .to_string();
-    let notes = data
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("New update available on GitHub.")
-        .chars()
-        .take(220)
-        .collect::<String>();
-
-    let mut download_url = String::new();
-    if let Some(assets) = data.get("assets").and_then(|a| a.as_array()) {
-        for asset in assets {
-            let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if name.to_lowercase().ends_with(".exe") {
-                if let Some(url) = asset.get("browser_download_url").and_then(|u| u.as_str()) {
-                    download_url = url.to_string();
-                    break;
+                let mut download_url = String::new();
+                if let Some(assets) = data.get("assets").and_then(|a| a.as_array()) {
+                    for asset in assets {
+                        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        if name.to_lowercase().ends_with(".exe") {
+                            if let Some(url) = asset.get("browser_download_url").and_then(|u| u.as_str()) {
+                                download_url = url.to_string();
+                                break;
+                            }
+                        }
+                    }
                 }
+
+                let is_newer = parse_semver(&latest_clean) > parse_semver(&current);
+                return Ok(UpdateInfo {
+                    update_available: is_newer,
+                    current_version: current,
+                    latest_version: latest_clean,
+                    release_url,
+                    download_url,
+                    notes,
+                });
             }
         }
     }
 
-    let is_newer = parse_semver(&latest_clean) > parse_semver(&current);
+    if let Some((tag, release_url)) = fetch_latest_release_via_redirect(&client).await {
+        let latest_clean = tag.trim().trim_start_matches('v').trim_start_matches('V').to_string();
+        let is_newer = parse_semver(&latest_clean) > parse_semver(&current);
+        let download_url = format!(
+            "https://github.com/Beluga00x/Discord-Quest-Runner/releases/download/{}/DiscordQuestRunner.exe",
+            tag
+        );
+        return Ok(UpdateInfo {
+            update_available: is_newer,
+            current_version: current,
+            latest_version: latest_clean,
+            release_url,
+            download_url,
+            notes: "New update available on GitHub.".into(),
+        });
+    }
+
     Ok(UpdateInfo {
-        update_available: is_newer,
-        current_version: current,
-        latest_version: latest_clean,
-        release_url,
-        download_url,
-        notes,
+        update_available: false,
+        current_version: current.clone(),
+        latest_version: current,
+        release_url: "https://github.com/Beluga00x/Discord-Quest-Runner/releases".into(),
+        download_url: String::new(),
+        notes: String::new(),
     })
 }
 
@@ -1856,68 +1929,88 @@ struct GitHubLiveStatus {
 #[tauri::command]
 async fn get_github_live_status(state: State<'_, AppState>) -> Result<GitHubLiveStatus, String> {
     let client = reqwest::Client::builder()
-        .user_agent("BELUGA-LiveSync/6.1")
-        .timeout(Duration::from_secs(8))
+        .user_agent("BELUGA-LiveSync/6.2")
+        .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let mut req = client.get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner");
-    if let Some(etag) = state.github_etag.lock().unwrap().clone() {
-        req = req.header("If-None-Match", etag);
-    }
-
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-
-    let repo_json: Value = if status.as_u16() == 304 {
-        state
-            .github_cached_json
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| json!({}))
-    } else if status.is_success() {
-        if let Some(new_etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
-            *state.github_etag.lock().unwrap() = Some(new_etag.to_string());
-        }
-        let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
-        *state.github_cached_json.lock().unwrap() = Some(parsed.clone());
-        parsed
-    } else {
-        return Err(format!("GitHub HTTP {}", status));
-    };
-
-    let stars = repo_json.get("stargazers_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    // Prefer rate-limit-free GitHub web/Atom endpoints first so shared/CGNAT IPs never hit 403
+    let atom_commit = fetch_latest_commit_via_atom(&client).await;
+    let redirect_rel = fetch_latest_release_via_redirect(&client).await;
 
     let mut commit_sha = String::from("main");
     let mut commit_msg = String::from("Connected to repository");
-    if let Ok(c_resp) = client
-        .get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/commits?per_page=1")
-        .send()
-        .await
-    {
-        if let Ok(arr) = c_resp.json::<Vec<Value>>().await {
-            if let Some(first) = arr.first() {
-                if let Some(sha) = first.get("sha").and_then(|v| v.as_str()) {
-                    commit_sha = sha.chars().take(7).collect();
-                }
-                if let Some(msg) = first.pointer("/commit/message").and_then(|v| v.as_str()) {
-                    commit_msg = msg.lines().next().unwrap_or("Updated repository").chars().take(70).collect();
+    let mut latest_rel = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let mut stars: u64 = 0;
+    let mut any_connected = false;
+
+    if let Some((sha, msg)) = atom_commit {
+        commit_sha = sha;
+        commit_msg = msg;
+        any_connected = true;
+    }
+    if let Some((tag, _)) = redirect_rel {
+        latest_rel = tag;
+        any_connected = true;
+    }
+
+    // Fall back to api.github.com if web/Atom endpoints were unavailable
+    if !any_connected {
+        let mut req = client.get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner");
+        if let Some(etag) = state.github_etag.lock().unwrap().clone() {
+            req = req.header("If-None-Match", etag);
+        }
+
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+
+        let repo_json: Value = if status.as_u16() == 304 {
+            state
+                .github_cached_json
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!({}))
+        } else if status.is_success() {
+            if let Some(new_etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
+                *state.github_etag.lock().unwrap() = Some(new_etag.to_string());
+            }
+            let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
+            *state.github_cached_json.lock().unwrap() = Some(parsed.clone());
+            parsed
+        } else {
+            return Err(format!("GitHub HTTP {}", status));
+        };
+
+        stars = repo_json.get("stargazers_count").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        if let Ok(c_resp) = client
+            .get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/commits?per_page=1")
+            .send()
+            .await
+        {
+            if let Ok(arr) = c_resp.json::<Vec<Value>>().await {
+                if let Some(first) = arr.first() {
+                    if let Some(sha) = first.get("sha").and_then(|v| v.as_str()) {
+                        commit_sha = sha.chars().take(7).collect();
+                    }
+                    if let Some(msg) = first.pointer("/commit/message").and_then(|v| v.as_str()) {
+                        commit_msg = msg.lines().next().unwrap_or("Updated repository").chars().take(70).collect();
+                    }
                 }
             }
         }
-    }
 
-    let mut latest_rel = format!("v{}", env!("CARGO_PKG_VERSION"));
-    if let Ok(r_resp) = client
-        .get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/releases/latest")
-        .send()
-        .await
-    {
-        if r_resp.status().is_success() {
-            if let Ok(r_json) = r_resp.json::<Value>().await {
-                if let Some(tag) = r_json.get("tag_name").and_then(|v| v.as_str()) {
-                    latest_rel = tag.to_string();
+        if let Ok(r_resp) = client
+            .get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/releases/latest")
+            .send()
+            .await
+        {
+            if r_resp.status().is_success() {
+                if let Ok(r_json) = r_resp.json::<Value>().await {
+                    if let Some(tag) = r_json.get("tag_name").and_then(|v| v.as_str()) {
+                        latest_rel = tag.to_string();
+                    }
                 }
             }
         }
