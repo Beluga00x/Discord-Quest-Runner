@@ -18,6 +18,7 @@ let liveLastTickMs = 0;
 
 const connDot = document.getElementById("conn-dot");
 const connText = document.getElementById("conn-text");
+const brandNameEl = document.getElementById("brand-name");
 const questsGrid = document.getElementById("quests-grid");
 const consoleLogs = document.getElementById("console-logs");
 const drawerLatest = document.getElementById("drawer-latest");
@@ -479,6 +480,10 @@ listen("studio-event", (event) => {
   if (data.log) addLog(data.log);
 
   if (kind === "QUEST_LIST" && Array.isArray(data.quests)) {
+    if (brandNameEl && data.user?.username) {
+      brandNameEl.textContent = data.user.username;
+      brandNameEl.title = data.user.handle ? `${data.user.username} (@${data.user.handle})` : data.user.username;
+    }
     allQuests = data.quests.map(q => {
       if (q.id === activeQuestId && !q.completed) {
         q.isRunning = true;
@@ -595,6 +600,10 @@ listen("studio-event", (event) => {
     }
   } else if (kind === "CONNECTION") {
     isDiscordConnected = Boolean(data.connected);
+    if (!isDiscordConnected && brandNameEl) {
+      brandNameEl.textContent = "BELUGA";
+      brandNameEl.title = "";
+    }
     if (data.connected) {
       connDot.className = "status-dot green";
       connText.textContent = `Connected • Port ${data.port || 9222}`;
@@ -689,7 +698,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.0.0 ready. Checking Discord connection...");
+  addLog("BELUGA v2.01 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
@@ -717,7 +726,7 @@ async function checkForGitHubUpdates() {
     const info = await invoke("check_github_update");
     const verChip = document.getElementById("app-ver-chip");
     if (verChip && info.currentVersion) {
-      verChip.textContent = `v${info.currentVersion}`;
+      verChip.textContent = `v${fmtDisplayVer(info.currentVersion)}`;
     }
     if (info && info.updateAvailable) {
       latestReleaseData = info;
@@ -755,6 +764,11 @@ document.querySelectorAll(".side-tab").forEach(btn => {
   });
 });
 
+function fmtDisplayVer(v) {
+  if (!v || v === "2.0.1") return "2.01";
+  return v;
+}
+
 async function runManualUpdateCheck(isUserClick) {
   if (manualCheckBtn) {
     manualCheckBtn.disabled = true;
@@ -766,7 +780,7 @@ async function runManualUpdateCheck(isUserClick) {
   try {
     const info = await invoke("check_github_update");
     if (updCardVer && info.currentVersion) {
-      updCardVer.textContent = `Current version: v${info.currentVersion} (GitHub: Beluga00x/Discord-Quest-Runner)`;
+      updCardVer.textContent = `Current version: v${fmtDisplayVer(info.currentVersion)} (GitHub: Beluga00x/Discord-Quest-Runner)`;
     }
     if (info && info.updateAvailable) {
       latestReleaseData = info;
@@ -786,9 +800,9 @@ async function runManualUpdateCheck(isUserClick) {
       if (manualInstallBtn) manualInstallBtn.style.display = "none";
       if (manualOpenGhBtn) manualOpenGhBtn.style.display = "inline-block";
       if (updCardDesc) {
-        updCardDesc.innerHTML = `<span style="color:#34d399;font-weight:600;">✓ You are running the latest version (v${escapeHtml(info.currentVersion)}).</span>`;
+        updCardDesc.innerHTML = `<span style="color:#34d399;font-weight:600;">✓ You are running the latest version (v${escapeHtml(fmtDisplayVer(info.currentVersion))}).</span>`;
       }
-      if (isUserClick) addLog(`Checked GitHub: v${info.currentVersion} is up to date.`);
+      if (isUserClick) addLog(`Checked GitHub: v${fmtDisplayVer(info.currentVersion)} is up to date.`);
     }
   } catch (err) {
     if (updCardDesc) {
@@ -895,7 +909,7 @@ function showUpdatePopup(info) {
   if (!info || !info.updateAvailable || updatePopupShownOnce) return;
   updatePopupShownOnce = true;
   document.getElementById("upd-pop-title").textContent = `Update v${info.latestVersion} Available!`;
-  document.getElementById("upd-pop-desc").textContent = `A newer version (v${info.latestVersion}) is available on GitHub. You are currently on v${info.currentVersion}.`;
+  document.getElementById("upd-pop-desc").textContent = `A newer version (v${info.latestVersion}) is available on GitHub. You are currently on v${fmtDisplayVer(info.currentVersion)}.`;
   document.getElementById("upd-pop-notes").textContent = info.notes || "Bug fixes and improvements.";
   if (updPopupModal) updPopupModal.classList.add("open");
 }
@@ -943,7 +957,7 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
   }
 });
-// --- BELUGA 5-Second Auto-Sync Loop ---
+// --- BELUGA 1-Second Auto-Sync Loop ---
 let autoSyncInFlight = false;
 
 async function runAutoSyncTick() {
@@ -961,4 +975,4 @@ async function runAutoSyncTick() {
   }
 }
 
-setInterval(runAutoSyncTick, 5000);
+setInterval(runAutoSyncTick, 1000);

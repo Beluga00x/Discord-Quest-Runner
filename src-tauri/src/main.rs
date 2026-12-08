@@ -43,6 +43,8 @@ struct StudioEvent {
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     quests: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<Value>,
     #[serde(rename = "questId", skip_serializing_if = "Option::is_none")]
     quest_id: Option<String>,
     #[serde(rename = "appId", skip_serializing_if = "Option::is_none")]
@@ -154,7 +156,49 @@ const SCRIPT_READ_QUESTS: &str = r#"
             });
         }
 
-        return JSON.stringify({ ok: true, quests: list });
+        let currentUser = null;
+        for (const modWrap of Object.values(wpRequire.c)) {
+            try {
+                const ex = modWrap?.exports;
+                if (!ex) continue;
+                for (const cand of [ex.default, ex.A, ex.Z, ex.Ay, ex]) {
+                    if (cand && typeof cand.getCurrentUser === "function" && typeof cand.getUser === "function") {
+                        const u = cand.getCurrentUser();
+                        if (u && (u.username || u.globalName)) {
+                            currentUser = u;
+                            break;
+                        }
+                    }
+                }
+                if (currentUser) break;
+            } catch (_) {}
+        }
+        if (!currentUser) {
+            for (const modWrap of Object.values(wpRequire.c)) {
+                try {
+                    const ex = modWrap?.exports;
+                    if (!ex) continue;
+                    for (const cand of [ex.default, ex.A, ex.Z, ex.Ay, ex]) {
+                        if (cand && typeof cand.getCurrentUser === "function") {
+                            const u = cand.getCurrentUser();
+                            if (u && u.id && (u.username || u.globalName)) {
+                                currentUser = u;
+                                break;
+                            }
+                        }
+                    }
+                    if (currentUser) break;
+                } catch (_) {}
+            }
+        }
+        const userInfo = currentUser ? {
+            username: currentUser.globalName || currentUser.username || "",
+            handle: currentUser.username || "",
+            id: String(currentUser.id || ""),
+            avatar: currentUser.avatar ? String(currentUser.avatar) : ""
+        } : null;
+
+        return JSON.stringify({ ok: true, quests: list, user: userInfo });
     } catch (e) {
         return JSON.stringify({ ok: false, loading: true, error: e?.message || String(e) });
     }
@@ -1137,7 +1181,7 @@ async fn restart_discord_with_debug(app: AppHandle, state: State<'_, AppState>) 
             connected: Some(false),
             label: Some("Restarting Discord...".into()),
             log: Some("Permission granted. Restarting Discord with debug bridge...".into()),
-            quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
             proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
             running: None, state_label: None, detail: None, port: None,
         },
@@ -1204,7 +1248,7 @@ async fn restart_discord_with_debug(app: AppHandle, state: State<'_, AppState>) 
                     connected: Some(true),
                     port: Some(found_port),
                     log: Some(format!("Connected to Discord on port {}. Syncing quests...", found_port)),
-                    quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+                    quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
                     proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                     running: None, state_label: None, detail: None, label: None,
                 },
@@ -1230,6 +1274,7 @@ async fn refresh_quests(app: AppHandle, state: State<'_, AppState>, silent: Opti
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                 if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                     let quests = parsed.get("quests").cloned().unwrap_or_else(|| json!([]));
+                    let user = parsed.get("user").cloned();
                     let count = quests.as_array().map(|a| a.len()).unwrap_or(0);
                     if count > 0 || attempt >= 5 {
                         let _ = app.emit(
@@ -1237,6 +1282,7 @@ async fn refresh_quests(app: AppHandle, state: State<'_, AppState>, silent: Opti
                             StudioEvent {
                                 kind: "QUEST_LIST".into(),
                                 quests: Some(quests),
+                                user,
                                 connected: Some(true),
                                 port: Some(port),
                                 log: if is_silent { None } else { Some(format!("Synced {} quest(s) from Discord.", count)) },
@@ -1310,7 +1356,7 @@ async fn claim_rewards(
         StudioEvent {
             kind: "LOG_ONLY".into(),
             log: Some(msg),
-            quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
             proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
             running: None, state_label: None, detail: None, connected: None, port: None, label: None,
         },
@@ -1344,7 +1390,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
             remaining_count: Some(0),
             detail: Some("Stopped by user.".into()),
             log: Some("Stopped all active quests & processes.".into()),
-            quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
             proc_status: None, seconds_done: None, completed: None, enrolled: None, claimed: None,
             connected: None, port: None, label: None,
         },
@@ -1354,7 +1400,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
         StudioEvent {
             kind: "ENGINE_INFO".into(),
             proc_status: Some("Stopped".into()),
-            quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
             seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
             running: None, state_label: None, detail: None, connected: None, port: None, label: None, log: None,
         },
@@ -1408,7 +1454,7 @@ async fn run_quests(
                         state_label: Some("Error".into()),
                         detail: Some("WebSocket connection failed".into()),
                         log: Some(e.to_string()),
-                        quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+                        quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
                         proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                         connected: None, port: None, label: None,
                     },
@@ -1501,7 +1547,7 @@ async fn run_quests(
                                             exe_path: Some(format!("{} (PID: {})", exe_name, pid)),
                                             proc_status: Some("Active".into()),
                                             log: Some(format!("Running native process {} (PID: {}) for {}", exe_name, pid, app_name)),
-                                            quests: None, quest_id: evt.quest_id.clone(), app_name: None,
+                                            quests: None, user: None, quest_id: evt.quest_id.clone(), app_name: None,
                                             seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                                             running: None, state_label: None, detail: None,
                                             connected: None, port: None, label: None,
@@ -1514,7 +1560,7 @@ async fn run_quests(
                                         StudioEvent {
                                             kind: "LOG_ONLY".into(),
                                             log: Some(format!("Native process error: {}", e)),
-                                            quests: None, quest_id: None, app_id: None, app_name: None,
+                                            quests: None, user: None, quest_id: None, app_id: None, app_name: None,
                                             exe_path: None, proc_status: None, seconds_done: None, remaining_count: None,
                                             completed: None, enrolled: None, claimed: None, running: None,
                                             state_label: None, detail: None, connected: None,
@@ -1531,7 +1577,7 @@ async fn run_quests(
                             StudioEvent {
                                 kind: "ENGINE_INFO".into(),
                                 proc_status: Some("Idle".into()),
-                                quests: None, quest_id: None, app_id: None, app_name: None,
+                                quests: None, user: None, quest_id: None, app_id: None, app_name: None,
                                 exe_path: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None,
                                 claimed: None, running: None, state_label: None,
                                 detail: None, connected: None, port: None, label: None, log: None,
