@@ -1963,10 +1963,32 @@ fn main() {
             get_github_live_status
         ])
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
+                let was_running = *state.is_running.lock().unwrap();
+                let preferred = *state.active_port.lock().unwrap();
                 *state.is_running.lock().unwrap() = false;
                 cleanup_dummy(&state);
+
+                if was_running {
+                    api.prevent_close();
+                    let app_handle = window.app_handle().clone();
+                    let _ = window.hide();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                            if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
+                                let _ = eval_and_get_str(
+                                    &ws_url,
+                                    "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioRunnerActive = false; window.__studioCancelled = true;",
+                                    false,
+                                )
+                                .await;
+                            }
+                        })
+                        .await;
+                        app_handle.exit(0);
+                    });
+                }
             }
         })
         .run(tauri::generate_context!())
