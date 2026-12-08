@@ -1328,6 +1328,105 @@ async fn open_quest_in_discord(state: State<'_, AppState>, quest_id: String) -> 
 }
 
 #[tauri::command]
+async fn accept_quest(app: AppHandle, state: State<'_, AppState>, quest_id: String) -> Result<String, String> {
+    let preferred = *state.active_port.lock().unwrap();
+    let (_, ws_url) = find_ready_discord_ws(preferred)
+        .await
+        .ok_or_else(|| "Discord is not connected.".to_string())?;
+
+    let clean_id = quest_id.replace('"', "");
+    let expr = format!(
+        r#"(async () => {{
+            try {{
+                delete window.$;
+                let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {{}}, r => r]);
+                webpackChunkdiscord_app.pop();
+
+                let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
+                let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
+                let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
+
+                if (!QuestsStore || !api) {{
+                    return JSON.stringify({{ ok: false, message: "Discord modules not ready yet." }});
+                }}
+
+                const qId = "{0}";
+                const existing = QuestsStore.getQuest(qId);
+                if (existing?.userStatus?.enrolledAt) {{
+                    return JSON.stringify({{ ok: true, message: "Quest is already accepted." }});
+                }}
+
+                const bodies = [
+                    {{ location: 11, is_targeted: false }},
+                    {{ location: 11 }},
+                    {{ location: 1 }},
+                    {{}}
+                ];
+                let lastErr = "";
+                for (const body of bodies) {{
+                    try {{
+                        const res = await api.post({{
+                            url: `/quests/${{qId}}/enroll`,
+                            body
+                        }});
+                        const userStatus = res?.body?.user_status ?? res?.body;
+                        if (userStatus && FluxDispatcher) {{
+                            FluxDispatcher.dispatch({{
+                                type: "QUESTS_USER_STATUS_UPDATE",
+                                user_status: userStatus
+                            }});
+                        }}
+                        await new Promise(r => setTimeout(r, 250));
+                        const updated = QuestsStore.getQuest(qId);
+                        if (userStatus?.enrolled_at || updated?.userStatus?.enrolledAt) {{
+                            return JSON.stringify({{ ok: true, message: "Quest accepted!" }});
+                        }}
+                    }} catch (err) {{
+                        lastErr = err?.body?.message || err?.message || String(err);
+                    }}
+                }}
+
+                try {{
+                    if (FluxDispatcher) FluxDispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: qId }});
+                    window.location.hash = "\x23/quests/" + qId;
+                }} catch (_) {{}}
+
+                return JSON.stringify({{
+                    ok: false,
+                    fallbackOpened: true,
+                    message: lastErr ? `Opened in Discord (${{lastErr}})` : "Opened in Discord to confirm acceptance."
+                }});
+            }} catch (e) {{
+                return JSON.stringify({{ ok: false, message: e?.message || String(e) }});
+            }}
+        }})()"#,
+        clean_id
+    );
+
+    let raw = eval_and_get_str(&ws_url, &expr, true).await?;
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "ok": false, "message": raw }));
+    let msg = parsed
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Accept check finished.")
+        .to_string();
+
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "LOG_ONLY".into(),
+            log: Some(msg.clone()),
+            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+            proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
+            running: None, state_label: None, detail: None, connected: None, port: None, label: None,
+        },
+    );
+
+    let _ = refresh_quests(app, state, Some(true)).await;
+    Ok(msg)
+}
+
+#[tauri::command]
 async fn claim_rewards(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1855,6 +1954,7 @@ fn main() {
             restart_discord_with_debug,
             refresh_quests,
             open_quest_in_discord,
+            accept_quest,
             run_quests,
             claim_rewards,
             stop_quests,

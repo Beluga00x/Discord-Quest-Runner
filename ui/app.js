@@ -249,7 +249,7 @@ window.openQuestDetails = (questId) => {
       `
       : `
         <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
-        <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); openQuestInDiscord('${q.id}')">Open in Discord to Accept</button>
+        <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); acceptQuest('${q.id}')">Accept Quest</button>
       `;
   } else {
     const label = q.secondsDone > 0 ? `▶ Resume (${Math.round(pct)}%)` : "▶ Run This Quest";
@@ -326,7 +326,7 @@ function renderQuests() {
     } else if (!q.enrolled) {
       btnHtml = isVideoQuest(q)
         ? `<button class="qc-action" onclick="event.stopPropagation(); runSingleQuest('${q.id}')">▶ Run</button>`
-        : `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Accept</button>`;
+        : `<button class="qc-action accept" onclick="event.stopPropagation(); acceptQuest('${q.id}')">Accept</button>`;
     }
 
     return `
@@ -390,6 +390,17 @@ window.openQuestInDiscord = async (questId) => {
     await invoke("open_quest_in_discord", { questId });
   } catch (err) {
     addLog(`Open quest error: ${err}`);
+  }
+};
+
+window.acceptQuest = async (questId) => {
+  if (!(await ensureConnectedWithPermission())) return;
+  const q = allQuests.find(x => x.id === questId);
+  addLog(`Accepting quest: ${q ? q.questName : questId}...`);
+  try {
+    await invoke("accept_quest", { questId });
+  } catch (err) {
+    addLog(`Accept quest error: ${err}`);
   }
 };
 
@@ -698,7 +709,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.01 ready. Checking Discord connection...");
+  addLog("BELUGA v2.0.2 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
