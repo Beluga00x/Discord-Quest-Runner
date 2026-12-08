@@ -141,8 +141,12 @@ function taskLabel(t) {
   }
 }
 
+function isVideoQuest(q) {
+  return q && (q.taskType === "WATCH_VIDEO" || q.taskType === "WATCH_VIDEO_ON_MOBILE");
+}
+
 function updateSmartGuide() {
-  const acceptedReady = allQuests.filter(q => q.enrolled && !q.completed && !q.expired);
+  const runnableReady = allQuests.filter(q => (q.enrolled || isVideoQuest(q)) && !q.completed && !q.expired);
   const unclaimed = allQuests.filter(q => q.completed && !q.claimed);
 
   if (!isDiscordConnected) {
@@ -161,10 +165,10 @@ function updateSmartGuide() {
     return;
   }
 
-  if (acceptedReady.length > 0) {
+  if (runnableReady.length > 0) {
     smartBanner.classList.add("ready");
     smartStepBadge.textContent = "READY";
-    smartMsg.innerHTML = `You have <b>${acceptedReady.length} accepted quest(s)</b> ready (including partially completed ones). Click <b>▶ Start All</b>!`;
+    smartMsg.innerHTML = `You have <b>${runnableReady.length} quest(s)</b> ready (accepted + auto video quests). Click <b>▶ Start All</b>!`;
     smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="document.getElementById('run-all-btn').click()">▶ Start All</button>`;
   } else if (unclaimed.length > 0) {
     smartBanner.classList.add("ready");
@@ -237,10 +241,15 @@ window.openQuestDetails = (questId) => {
       <button class="pill-btn mint" onclick="document.getElementById('details-modal').classList.remove('open'); claimSingleQuest('${q.id}')">Claim Reward</button>
     `;
   } else if (!q.enrolled) {
-    actionsEl.innerHTML = `
-      <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
-      <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); openQuestInDiscord('${q.id}')">Open in Discord to Accept</button>
-    `;
+    actionsEl.innerHTML = isVideoQuest(q)
+      ? `
+        <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
+        <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); runSingleQuest('${q.id}')">▶ Auto-Accept & Run</button>
+      `
+      : `
+        <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
+        <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); openQuestInDiscord('${q.id}')">Open in Discord to Accept</button>
+      `;
   } else {
     const label = q.secondsDone > 0 ? `▶ Resume (${Math.round(pct)}%)` : "▶ Run This Quest";
     actionsEl.innerHTML = `
@@ -314,7 +323,9 @@ function renderQuests() {
       stateText = "COMPLETED";
       btnHtml = `<button class="qc-action claim" onclick="event.stopPropagation(); claimSingleQuest('${q.id}')">Claim</button>`;
     } else if (!q.enrolled) {
-      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Accept</button>`;
+      btnHtml = isVideoQuest(q)
+        ? `<button class="qc-action" onclick="event.stopPropagation(); runSingleQuest('${q.id}')">▶ Run</button>`
+        : `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Accept</button>`;
     }
 
     return `
@@ -485,6 +496,7 @@ listen("studio-event", (event) => {
   } else if (kind === "PROGRESS") {
     const q = allQuests.find(x => x.id === data.questId);
     if (q) {
+      if (data.enrolled === true) q.enrolled = true;
       const incomingSec = typeof data.secondsDone === "number" ? data.secondsDone : null;
       const isCompletionEvent = Boolean(data.completed || data.claimed);
 
@@ -612,9 +624,9 @@ runAllBtn.addEventListener("click", async () => {
   stopAllBtn.disabled = false;
   heroState.textContent = "STARTING";
   heroState.className = "live-tag running";
-  heroSub.textContent = "Connecting to Discord & queuing accepted quests...";
+  heroSub.textContent = "Connecting to Discord & queuing quests...";
   updateSmartGuide();
-  addLog("Starting all accepted quests...");
+  addLog("Starting all ready quests (including unaccepted video quests)...");
   try {
     await invoke("run_quests", {
       targetQuestId: null,

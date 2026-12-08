@@ -60,6 +60,8 @@ struct StudioEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     completed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    enrolled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     claimed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     running: Option<bool>,
@@ -316,9 +318,13 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
         }}
 
         const supportedTasks = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY"];
+        const isVideoQuestObj = (q) => {{
+            const tc = q.config?.taskConfig ?? q.config?.taskConfigV2;
+            return tc?.tasks?.WATCH_VIDEO != null || tc?.tasks?.WATCH_VIDEO_ON_MOBILE != null;
+        }};
         const queue = [...QuestsStore.quests.values()].filter(q => {{
             if (TARGET_ID && String(q.id) !== TARGET_ID) return false;
-            if (!TARGET_ID && !q.userStatus?.enrolledAt) return false;
+            if (!TARGET_ID && !q.userStatus?.enrolledAt && !isVideoQuestObj(q)) return false;
             if (q.userStatus?.completedAt) return false;
             if (new Date(q.config.expiresAt).getTime() <= Date.now()) return false;
             const tc = q.config.taskConfig ?? q.config.taskConfigV2;
@@ -327,11 +333,11 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
 
         if (queue.length === 0) {{
             if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }}
-            emitStudio({{ kind: "STATE", running: false, stateLabel: "Idle", remainingCount: 0, detail: "No accepted quests in queue. Accept a quest in Discord first.", log: "No eligible accepted quests found." }});
+            emitStudio({{ kind: "STATE", running: false, stateLabel: "Idle", remainingCount: 0, detail: "No runnable quests in queue. Accept a game/stream quest in Discord first.", log: "No eligible quests found." }});
             return;
         }}
 
-        emitStudio({{ kind: "STATE", running: true, stateLabel: "Running", remainingCount: queue.length, detail: `Queued ${{queue.length}} quest(s)...`, log: `Queued ${{queue.length}} accepted quest(s).` }});
+        emitStudio({{ kind: "STATE", running: true, stateLabel: "Running", remainingCount: queue.length, detail: `Queued ${{queue.length}} quest(s)...`, log: `Queued ${{queue.length}} quest(s).` }});
 
         const claimReward = async (questObj, questName) => {{
             if (!AUTO_CLAIM) return;
@@ -596,9 +602,76 @@ fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
                     }}
 
                 }} else if (taskType === "WATCH_VIDEO" || taskType === "WATCH_VIDEO_ON_MOBILE") {{
+                    let enrolledAtMs = quest.userStatus?.enrolledAt ? new Date(quest.userStatus.enrolledAt).getTime() : 0;
+                    if (!enrolledAtMs) {{
+                        emitStudio({{
+                            kind: "PROGRESS",
+                            questId,
+                            secondsDone,
+                            remainingCount,
+                            completed: false,
+                            detail: `Auto-accepting video quest: ${{questName}}...`,
+                            log: `Auto-accepting video quest: ${{questName}}`
+                        }});
+
+                        const enrollBodies = [
+                            {{ location: 11, is_targeted: false }},
+                            {{ location: 11 }},
+                            {{ location: 1 }},
+                            {{}}
+                        ];
+                        let enrolledOk = false;
+                        let lastEnrollErr = "";
+                        for (const body of enrollBodies) {{
+                            try {{
+                                const eRes = await api.post({{
+                                    url: `/quests/${{questId}}/enroll`,
+                                    body
+                                }});
+                                const userStatus = eRes?.body?.user_status ?? eRes?.body;
+                                if (userStatus && FluxDispatcher) {{
+                                    FluxDispatcher.dispatch({{
+                                        type: "QUESTS_USER_STATUS_UPDATE",
+                                        user_status: userStatus
+                                    }});
+                                }}
+                                const enrolledIso = userStatus?.enrolled_at || QuestsStore.getQuest(questId)?.userStatus?.enrolledAt;
+                                if (enrolledIso) {{
+                                    enrolledAtMs = new Date(enrolledIso).getTime();
+                                    enrolledOk = true;
+                                    break;
+                                }}
+                            }} catch (err) {{
+                                lastEnrollErr = err?.body?.message || err?.message || String(err);
+                            }}
+                        }}
+
+                        if (!enrolledOk) {{
+                            await new Promise(r => setTimeout(r, 400));
+                            const liveQ = QuestsStore.getQuest(questId);
+                            if (liveQ?.userStatus?.enrolledAt) {{
+                                enrolledAtMs = new Date(liveQ.userStatus.enrolledAt).getTime();
+                                enrolledOk = true;
+                            }} else {{
+                                throw new Error(lastEnrollErr || "Could not auto-accept video quest");
+                            }}
+                        }}
+
+                        emitStudio({{
+                            kind: "PROGRESS",
+                            questId,
+                            secondsDone,
+                            remainingCount,
+                            enrolled: true,
+                            completed: false,
+                            detail: `Auto-accepted ${{questName}}. Completing video...`,
+                            log: `Auto-accepted video quest: ${{questName}}`
+                        }});
+                    }}
+
                     const speed = 7;
                     const maxFuture = 10;
-                    const enrolledAt = new Date(quest.userStatus?.enrolledAt || Date.now()).getTime();
+                    const enrolledAt = enrolledAtMs || Date.now();
                     let completed = false;
 
                     while (!window.__studioCancelled && secondsDone < secondsNeeded) {{
@@ -1065,7 +1138,7 @@ async fn restart_discord_with_debug(app: AppHandle, state: State<'_, AppState>) 
             label: Some("Restarting Discord...".into()),
             log: Some("Permission granted. Restarting Discord with debug bridge...".into()),
             quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, remaining_count: None, completed: None, claimed: None,
+            proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
             running: None, state_label: None, detail: None, port: None,
         },
     );
@@ -1132,7 +1205,7 @@ async fn restart_discord_with_debug(app: AppHandle, state: State<'_, AppState>) 
                     port: Some(found_port),
                     log: Some(format!("Connected to Discord on port {}. Syncing quests...", found_port)),
                     quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-                    proc_status: None, seconds_done: None, remaining_count: None, completed: None, claimed: None,
+                    proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                     running: None, state_label: None, detail: None, label: None,
                 },
             );
@@ -1168,7 +1241,7 @@ async fn refresh_quests(app: AppHandle, state: State<'_, AppState>, silent: Opti
                                 port: Some(port),
                                 log: if is_silent { None } else { Some(format!("Synced {} quest(s) from Discord.", count)) },
                                 quest_id: None, app_id: None, app_name: None, exe_path: None,
-                                proc_status: None, seconds_done: None, remaining_count: None, completed: None, claimed: None,
+                                proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                                 running: None, state_label: None, detail: None, label: None,
                             },
                         );
@@ -1238,7 +1311,7 @@ async fn claim_rewards(
             kind: "LOG_ONLY".into(),
             log: Some(msg),
             quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, remaining_count: None, completed: None, claimed: None,
+            proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
             running: None, state_label: None, detail: None, connected: None, port: None, label: None,
         },
     );
@@ -1272,7 +1345,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
             detail: Some("Stopped by user.".into()),
             log: Some("Stopped all active quests & processes.".into()),
             quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, completed: None, claimed: None,
+            proc_status: None, seconds_done: None, completed: None, enrolled: None, claimed: None,
             connected: None, port: None, label: None,
         },
     );
@@ -1282,7 +1355,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
             kind: "ENGINE_INFO".into(),
             proc_status: Some("Stopped".into()),
             quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            seconds_done: None, remaining_count: None, completed: None, claimed: None,
+            seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
             running: None, state_label: None, detail: None, connected: None, port: None, label: None, log: None,
         },
     );
@@ -1336,7 +1409,7 @@ async fn run_quests(
                         detail: Some("WebSocket connection failed".into()),
                         log: Some(e.to_string()),
                         quests: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-                        proc_status: None, seconds_done: None, remaining_count: None, completed: None, claimed: None,
+                        proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                         connected: None, port: None, label: None,
                     },
                 );
@@ -1429,7 +1502,7 @@ async fn run_quests(
                                             proc_status: Some("Active".into()),
                                             log: Some(format!("Running native process {} (PID: {}) for {}", exe_name, pid, app_name)),
                                             quests: None, quest_id: evt.quest_id.clone(), app_name: None,
-                                            seconds_done: None, remaining_count: None, completed: None, claimed: None,
+                                            seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
                                             running: None, state_label: None, detail: None,
                                             connected: None, port: None, label: None,
                                         },
@@ -1443,7 +1516,7 @@ async fn run_quests(
                                             log: Some(format!("Native process error: {}", e)),
                                             quests: None, quest_id: None, app_id: None, app_name: None,
                                             exe_path: None, proc_status: None, seconds_done: None, remaining_count: None,
-                                            completed: None, claimed: None, running: None,
+                                            completed: None, enrolled: None, claimed: None, running: None,
                                             state_label: None, detail: None, connected: None,
                                             port: None, label: None,
                                         },
@@ -1459,7 +1532,7 @@ async fn run_quests(
                                 kind: "ENGINE_INFO".into(),
                                 proc_status: Some("Idle".into()),
                                 quests: None, quest_id: None, app_id: None, app_name: None,
-                                exe_path: None, seconds_done: None, remaining_count: None, completed: None,
+                                exe_path: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None,
                                 claimed: None, running: None, state_label: None,
                                 detail: None, connected: None, port: None, label: None, log: None,
                             },
