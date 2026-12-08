@@ -28,6 +28,7 @@ struct AppState {
     dummy_dir: Mutex<Option<PathBuf>>,
     active_port: Mutex<u16>,
     is_running: Mutex<bool>,
+    run_generation: Mutex<u64>,
     github_etag: Mutex<Option<String>>,
     github_cached_json: Mutex<Option<Value>>,
 }
@@ -1467,6 +1468,10 @@ async fn claim_rewards(
 
 #[tauri::command]
 async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut gen = state.run_generation.lock().unwrap();
+        *gen = gen.wrapping_add(1);
+    }
     *state.is_running.lock().unwrap() = false;
     cleanup_dummy(&state);
 
@@ -1474,7 +1479,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
         let _ = eval_and_get_str(
             &ws_url,
-            "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioRunnerActive = false; window.__studioCancelled = true;",
+            "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioRunnerActive = false; window.__studioCancelled = true; window.__studioEventQueue = [];",
             false,
         )
         .await;
@@ -1517,6 +1522,11 @@ async fn run_quests(
     if *state.is_running.lock().unwrap() {
         return Ok(());
     }
+    let my_gen = {
+        let mut gen = state.run_generation.lock().unwrap();
+        *gen = gen.wrapping_add(1);
+        *gen
+    };
     *state.is_running.lock().unwrap() = true;
 
     let preferred = *state.active_port.lock().unwrap();
@@ -1575,9 +1585,9 @@ async fn run_quests(
         let _ = ws.send(Message::Text(eval_cmd.to_string())).await;
 
         let mut msg_id: u64 = 10;
-        while *state_handle.is_running.lock().unwrap() {
+        while *state_handle.is_running.lock().unwrap() && *state_handle.run_generation.lock().unwrap() == my_gen {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if !*state_handle.is_running.lock().unwrap() {
+            if !*state_handle.is_running.lock().unwrap() || *state_handle.run_generation.lock().unwrap() != my_gen {
                 break;
             }
 
@@ -1613,6 +1623,9 @@ async fn run_quests(
 
             if let Ok(events) = serde_json::from_str::<Vec<StudioEvent>>(&batch_json) {
                 for evt in events {
+                    if *state_handle.run_generation.lock().unwrap() != my_gen {
+                        break;
+                    }
                     if !*state_handle.is_running.lock().unwrap() {
                         break;
                     }
@@ -1687,15 +1700,19 @@ async fn run_quests(
                     let finished = evt.kind == "STATE" && evt.running == Some(false);
                     let _ = app_clone.emit("studio-event", evt);
                     if finished {
-                        *state_handle.is_running.lock().unwrap() = false;
+                        if *state_handle.run_generation.lock().unwrap() == my_gen {
+                            *state_handle.is_running.lock().unwrap() = false;
+                        }
                         break;
                     }
                 }
             }
         }
 
-        cleanup_dummy(&state_handle);
-        *state_handle.is_running.lock().unwrap() = false;
+        if *state_handle.run_generation.lock().unwrap() == my_gen {
+            cleanup_dummy(&state_handle);
+            *state_handle.is_running.lock().unwrap() = false;
+        }
         let _ = ws.close(None).await;
     });
 
@@ -2039,6 +2056,7 @@ fn main() {
             dummy_dir: Mutex::new(None),
             active_port: Mutex::new(9222),
             is_running: Mutex::new(false),
+            run_generation: Mutex::new(0),
             github_etag: Mutex::new(None),
             github_cached_json: Mutex::new(None),
         })

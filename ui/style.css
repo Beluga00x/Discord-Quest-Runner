@@ -327,7 +327,7 @@ body {
   grid-template-columns: repeat(3, 1fr);
   gap: 9px;
   overflow-y: auto;
-  padding-right: 4px;
+  padding: 3px 4px 4px 0;
   align-content: start;
 }
 .deck-grid::-webkit-scrollbar { width: 5px; }
@@ -345,7 +345,7 @@ body {
   transition: transform 0.15s ease, border-color 0.2s ease;
 }
 .q-card:hover { border-color: rgba(124, 92, 255, 0.45); transform: translateY(-1px); }
-.q-card.running {
+.q-card.running, .q-card.running:hover {
   border-color: #38bdf8;
   background: linear-gradient(160deg, rgba(26, 32, 52, 0.95), rgba(19, 21, 31, 0.95));
 }

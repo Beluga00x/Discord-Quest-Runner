@@ -7,6 +7,7 @@ let searchQuery = "";
 let logCount = 0;
 let isDiscordConnected = false;
 let isRunnerActive = false;
+let lockedTargetQuestId = null;
 let pendingRestartAction = null;
 
 // Live smooth timer state for the currently active quest
@@ -184,17 +185,39 @@ function updateSmartGuide() {
   }
 }
 
-function askRestartPermission(titleText, descText, onApproved) {
-  modalTitle.textContent = titleText;
-  modalDesc.textContent = descText;
-  pendingRestartAction = onApproved;
+function showConfirmModal({ title, desc, note, cancelText, confirmText, onConfirm }) {
+  modalTitle.textContent = title;
+  modalDesc.textContent = desc;
+  const noteEl = restartModal.querySelector(".modal-note");
+  if (noteEl) {
+    if (note) {
+      noteEl.innerHTML = note;
+      noteEl.style.display = "block";
+    } else {
+      noteEl.style.display = "none";
+    }
+  }
+  modalCancelBtn.textContent = cancelText || "Cancel";
+  modalConfirmBtn.textContent = confirmText || "Confirm";
+  pendingRestartAction = onConfirm;
   restartModal.classList.add("open");
+}
+
+function askRestartPermission(titleText, descText, onApproved) {
+  showConfirmModal({
+    title: titleText,
+    desc: descText,
+    note: "• Any active voice call or screen share will briefly disconnect.<br/>• Your Discord login and settings remain 100% safe.",
+    cancelText: "Not Now",
+    confirmText: "Yes, Restart & Connect",
+    onConfirm: onApproved
+  });
 }
 
 modalCancelBtn.addEventListener("click", () => {
   restartModal.classList.remove("open");
   pendingRestartAction = null;
-  addLog("Discord restart cancelled by user.");
+  addLog("Action cancelled by user.");
 });
 
 modalConfirmBtn.addEventListener("click", async () => {
@@ -242,15 +265,10 @@ window.openQuestDetails = (questId) => {
       <button class="pill-btn mint" onclick="document.getElementById('details-modal').classList.remove('open'); claimSingleQuest('${q.id}')">Claim Reward</button>
     `;
   } else if (!q.enrolled) {
-    actionsEl.innerHTML = isVideoQuest(q)
-      ? `
-        <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
-        <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); runSingleQuest('${q.id}')">▶ Auto-Accept & Run</button>
-      `
-      : `
-        <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
-        <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); acceptQuest('${q.id}')">Accept Quest</button>
-      `;
+    actionsEl.innerHTML = `
+      <button class="pill-btn ghost" onclick="document.getElementById('details-modal').classList.remove('open')">Close</button>
+      <button class="pill-btn primary" onclick="document.getElementById('details-modal').classList.remove('open'); acceptQuest('${q.id}')">Accept Quest</button>
+    `;
   } else {
     const label = q.secondsDone > 0 ? `▶ Resume (${Math.round(pct)}%)` : "▶ Run This Quest";
     actionsEl.innerHTML = `
@@ -324,9 +342,7 @@ function renderQuests() {
       stateText = "COMPLETED";
       btnHtml = `<button class="qc-action claim" onclick="event.stopPropagation(); claimSingleQuest('${q.id}')">Claim</button>`;
     } else if (!q.enrolled) {
-      btnHtml = isVideoQuest(q)
-        ? `<button class="qc-action" onclick="event.stopPropagation(); runSingleQuest('${q.id}')">▶ Run</button>`
-        : `<button class="qc-action accept" onclick="event.stopPropagation(); acceptQuest('${q.id}')">Accept</button>`;
+      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); acceptQuest('${q.id}')">Accept</button>`;
     }
 
     return `
@@ -405,9 +421,36 @@ window.acceptQuest = async (questId) => {
 };
 
 window.runSingleQuest = async (questId) => {
-  if (isRunnerActive) return;
+  if (isRunnerActive) {
+    if (questId === activeQuestId) return;
+    const currentQ = allQuests.find(x => x.id === activeQuestId);
+    const nextQ = allQuests.find(x => x.id === questId);
+    const currentName = currentQ ? currentQ.questName : "Current quest";
+    const nextName = nextQ ? nextQ.questName : "this quest";
+    showConfirmModal({
+      title: "Overwrite Running Quest?",
+      desc: `"${currentName}" is currently running. Do you want to stop it and start "${nextName}" instead?`,
+      note: "• Any progress already synced to Discord will be saved.",
+      cancelText: "Keep Running",
+      confirmText: "Yes, Switch Quest",
+      onConfirm: async () => {
+        addLog(`Stopping "${currentName}" to start "${nextName}"...`);
+        isRunnerActive = false;
+        activeQuestId = null;
+        liveServerSec = 0;
+        liveDisplaySec = 0;
+        liveTotalSec = 0;
+        allQuests.forEach(item => { item.isRunning = false; });
+        try { await invoke("stop_quests"); } catch (_) {}
+        await new Promise(r => setTimeout(r, 350));
+        await window.runSingleQuest(questId);
+      }
+    });
+    return;
+  }
   if (!(await ensureConnectedWithPermission())) return;
   isRunnerActive = true;
+  lockedTargetQuestId = questId;
   runAllBtn.disabled = true;
   runAllBtn.textContent = "⏳ Starting...";
   stopAllBtn.disabled = false;
@@ -435,6 +478,7 @@ window.runSingleQuest = async (questId) => {
     });
   } catch (err) {
     isRunnerActive = false;
+    lockedTargetQuestId = null;
     activeQuestId = null;
     liveServerSec = 0;
     liveDisplaySec = 0;
@@ -496,7 +540,7 @@ listen("studio-event", (event) => {
       brandNameEl.title = data.user.handle ? `${data.user.username} (@${data.user.handle})` : data.user.username;
     }
     allQuests = data.quests.map(q => {
-      if (q.id === activeQuestId && !q.completed) {
+      if (isRunnerActive && q.id === activeQuestId && !q.completed) {
         q.isRunning = true;
         const serverDone = q.secondsDone || 0;
         if (serverDone > liveServerSec) {
@@ -510,6 +554,9 @@ listen("studio-event", (event) => {
     });
     renderQuests();
   } else if (kind === "PROGRESS") {
+    if (lockedTargetQuestId && data.questId && data.questId !== lockedTargetQuestId) {
+      return;
+    }
     const q = allQuests.find(x => x.id === data.questId);
     if (q) {
       if (data.enrolled === true) q.enrolled = true;
@@ -594,6 +641,7 @@ listen("studio-event", (event) => {
     }
     if (data.detail) heroSub.textContent = data.detail;
     if (!running) {
+      lockedTargetQuestId = null;
       activeQuestId = null;
       liveServerSec = 0;
       liveDisplaySec = 0;
@@ -636,6 +684,7 @@ runAllBtn.addEventListener("click", async () => {
     return;
   }
   isRunnerActive = true;
+  lockedTargetQuestId = null;
   activeQuestId = null;
   liveServerSec = 0;
   liveDisplaySec = 0;
@@ -664,6 +713,7 @@ runAllBtn.addEventListener("click", async () => {
 
 stopAllBtn.addEventListener("click", async () => {
   isRunnerActive = false;
+  lockedTargetQuestId = null;
   activeQuestId = null;
   liveServerSec = 0;
   liveDisplaySec = 0;
@@ -709,7 +759,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.0.2 ready. Checking Discord connection...");
+  addLog("BELUGA v2.0.3 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
