@@ -1,11 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BELUGA — Discord Quest Automator</title>
   <link rel="stylesheet" href="style.css" />
 </head>
+
 <body>
   <div class="ambient-glow glow-1"></div>
   <div class="ambient-glow glow-2"></div>
@@ -36,10 +38,11 @@
       <div class="modal-icon">🐱</div>
       <h3 class="modal-title" id="modal-title">Permission to Restart Discord</h3>
       <p class="modal-desc" id="modal-desc">
-        To sync and complete your Discord quests automatically, Discord needs to restart once with its local debug bridge enabled.
+        To sync and complete your Discord quests automatically, Discord needs to restart once with its local debug
+        bridge enabled.
       </p>
       <div class="modal-note">
-        • Any active voice call or screen share will briefly disconnect.<br/>
+        • Any active voice call or screen share will briefly disconnect.<br />
         • Your Discord login and settings remain 100% safe.
       </div>
       <div class="modal-actions">
@@ -108,19 +111,22 @@
             <circle cx="23" cy="33.8" r="1.15" fill="#ffffff" />
             <circle cx="39" cy="33.8" r="1.15" fill="#ffffff" />
             <polygon points="30,39 34,39 32,41.6" fill="#ff85b3" />
-            <path d="M27.5 42 Q29.8 45.2 32 42 Q34.2 45.2 36.5 42" stroke="#181822" stroke-width="1.8" fill="none" stroke-linecap="round" />
+            <path d="M27.5 42 Q29.8 45.2 32 42 Q34.2 45.2 36.5 42" stroke="#181822" stroke-width="1.8" fill="none"
+              stroke-linecap="round" />
           </svg>
         </div>
         <div>
           <div class="brand-row">
             <span class="brand-name" id="brand-name">BELUGA</span>
-            <span class="version-chip" id="app-ver-chip">v2.0.3</span>
-            <button id="top-update-pill" class="upd-top-pill" style="display:none;" title="Update available">⬆ Update</button>
+            <span class="version-chip" id="app-ver-chip">v2.0.4</span>
+            <button id="top-update-pill" class="upd-top-pill" style="display:none;" title="Update available">⬆
+              Update</button>
           </div>
           <div class="conn-pill-row">
             <span id="conn-dot" class="status-dot amber"></span>
             <span id="conn-text">Checking Discord...</span>
-            <button id="restart-discord-btn" class="restart-pill-btn" title="Restart Discord to Connect">↻ Restart</button>
+            <button id="restart-discord-btn" class="restart-pill-btn" title="Restart Discord to Connect">↻
+              Restart</button>
             <span id="gh-live-pill" class="gh-live-pill" title="Real-time GitHub Sync Status">● GitHub Live</span>
           </div>
         </div>
@@ -185,7 +191,7 @@
           <span id="upd-dot-badge" class="upd-mini-dot" style="display:none;">●</span>
         </button>
 
-        </aside>
+      </aside>
 
       <!-- Right Main Content Column -->
       <div class="right-stage">
@@ -196,7 +202,8 @@
             <span class="smart-msg" id="smart-msg">Checking if Discord is connected...</span>
           </div>
           <div class="smart-right" id="smart-action-slot">
-            <button class="pill-btn primary sm" onclick="document.getElementById('restart-discord-btn').click()">Connect Discord</button>
+            <button class="pill-btn primary sm" onclick="document.getElementById('restart-discord-btn').click()">Connect
+              Discord</button>
           </div>
         </div>
 
@@ -206,7 +213,8 @@
             <div class="ring-wrap">
               <svg class="prog-ring" width="64" height="64" viewBox="0 0 68 68">
                 <circle class="ring-bg" cx="34" cy="34" r="28" />
-                <circle class="ring-fg" id="hero-ring" cx="34" cy="34" r="28" stroke-dasharray="175.93" stroke-dashoffset="175.93" />
+                <circle class="ring-fg" id="hero-ring" cx="34" cy="34" r="28" stroke-dasharray="175.93"
+                  stroke-dashoffset="175.93" />
               </svg>
               <span class="ring-pct" id="hero-pct">0%</span>
             </div>
@@ -217,7 +225,8 @@
                 <span class="native-tag" id="hero-native-exe">Ready</span>
               </div>
               <h2 class="spot-title" id="hero-title">No quest running right now</h2>
-              <p class="spot-sub" id="hero-sub">Click <b>▶ Start All</b> above (or <b>▶ Run / Resume</b> on any quest card) to complete quests automatically.</p>
+              <p class="spot-sub" id="hero-sub">Click <b>▶ Start All</b> above (or <b>▶ Run / Resume</b> on any quest
+                card) to complete quests automatically.</p>
             </div>
           </div>
 
@@ -234,7 +243,8 @@
         <section class="updates-panel" id="updates-panel" style="display: none;">
           <div class="upd-card-box">
             <h3 class="upd-card-title">App Updates</h3>
-            <div class="upd-card-ver" id="upd-card-ver">Current version: v2.0.3 (GitHub: Beluga00x/Discord-Quest-Runner)</div>
+            <div class="upd-card-ver" id="upd-card-ver">Current version: v2.0.4 (GitHub: Beluga00x/Discord-Quest-Runner)
+            </div>
             <div class="gh-live-grid">
               <div class="gh-stat-box">
                 <span class="gh-stat-lbl">GITHUB CONNECTION</span>
@@ -253,15 +263,23 @@
                 <strong id="gh-sync-time">Just now</strong>
               </div>
             </div>
-            <p class="upd-card-desc" id="upd-card-desc">Click 'Check for Updates' to see if a newer release is available.</p>
+            <p class="upd-card-desc" id="upd-card-desc">Click 'Check for Updates' to see if a newer release is
+              available.</p>
             <div class="upd-card-actions">
               <button id="manual-check-upd-btn" class="upd-check-btn">Check for Updates</button>
-              <button id="manual-install-upd-btn" class="pill-btn mint" style="display: none;">⬇ Install Update Now</button>
+              <button id="manual-install-upd-btn" class="pill-btn mint" style="display: none;">⬇ Install Update
+                Now</button>
               <button id="manual-open-gh-btn" class="pill-btn ghost" style="display: none;">Open GitHub Release</button>
             </div>
             <div class="upd-release-notes" id="upd-release-notes" style="display: none;"></div>
           </div>
         </section>
+
+        <!-- Not Accepted Bulk Action Bar (Visible only in Not Accepted tab) -->
+        <div class="not-accepted-bar" id="not-accepted-bar" style="display: none;">
+          <span class="na-bar-text" id="na-bar-text">✦ 0 unaccepted quest(s) ready to accept</span>
+          <button class="pill-btn primary sm" id="accept-all-btn" onclick="acceptAllQuests()">✓ Accept All (0)</button>
+        </div>
 
         <!-- Quests Deck Grid -->
         <main class="deck-grid" id="quests-grid">
@@ -289,4 +307,5 @@
 
   <script src="app.js"></script>
 </body>
+
 </html>

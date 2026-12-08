@@ -7,6 +7,7 @@ let searchQuery = "";
 let logCount = 0;
 let isDiscordConnected = false;
 let isRunnerActive = false;
+let isAcceptingAll = false;
 let lockedTargetQuestId = null;
 let pendingRestartAction = null;
 
@@ -148,7 +149,8 @@ function isVideoQuest(q) {
 }
 
 function updateSmartGuide() {
-  const runnableReady = allQuests.filter(q => (q.enrolled || isVideoQuest(q)) && !q.completed && !q.expired);
+  const acceptedReady = allQuests.filter(q => q.enrolled && !q.completed && !q.expired);
+  const unacceptedList = allQuests.filter(q => !q.enrolled && !q.completed && !q.expired);
   const unclaimed = allQuests.filter(q => q.completed && !q.claimed);
 
   if (!isDiscordConnected) {
@@ -167,11 +169,24 @@ function updateSmartGuide() {
     return;
   }
 
-  if (runnableReady.length > 0) {
+  if (isAcceptingAll) {
     smartBanner.classList.add("ready");
-    smartStepBadge.textContent = "READY";
-    smartMsg.innerHTML = `You have <b>${runnableReady.length} quest(s)</b> ready (accepted + auto video quests). Click <b>▶ Start All</b>!`;
+    smartStepBadge.textContent = "STEP 2";
+    smartMsg.innerHTML = "Accepting quests safely (with rate-limit protection)...";
+    smartActionSlot.innerHTML = `<button class="pill-btn primary sm" disabled>⏳ Accepting...</button>`;
+    return;
+  }
+
+  if (acceptedReady.length > 0) {
+    smartBanner.classList.add("ready");
+    smartStepBadge.textContent = "STEP 3";
+    smartMsg.innerHTML = `You have <b>${acceptedReady.length} accepted quest(s)</b> ready. Click <b>▶ Start All</b> to start!`;
     smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="document.getElementById('run-all-btn').click()">▶ Start All</button>`;
+  } else if (unacceptedList.length > 0) {
+    smartBanner.classList.remove("ready");
+    smartStepBadge.textContent = "STEP 2";
+    smartMsg.innerHTML = `You have <b>${unacceptedList.length} unaccepted quest(s)</b>. Click <b>✓ Accept Quests</b> first, then start in Step 3.`;
+    smartActionSlot.innerHTML = `<button class="pill-btn primary sm" onclick="acceptAllQuests()">✓ Accept Quests</button>`;
   } else if (unclaimed.length > 0) {
     smartBanner.classList.add("ready");
     smartStepBadge.textContent = "CLAIM";
@@ -180,8 +195,8 @@ function updateSmartGuide() {
   } else {
     smartBanner.classList.remove("ready");
     smartStepBadge.textContent = "STEP 2";
-    smartMsg.innerHTML = "Open <b>Not Accepted</b> tab (or Discord → Discover → Quests), accept a quest, then click <b>↻ Sync</b>.";
-    smartActionSlot.innerHTML = `<button class="pill-btn ghost sm" onclick="document.getElementById('refresh-btn').click()">↻ Sync Quests</button>`;
+    smartMsg.innerHTML = "No new quests found right now. Open <b>Not Accepted</b> tab or check back later.";
+    smartActionSlot.innerHTML = `<button class="pill-btn ghost sm" onclick="document.querySelector('[data-filter=&quot;available&quot;]').click()">Accept Quests</button>`;
   }
 }
 
@@ -249,12 +264,12 @@ window.openQuestDetails = (questId) => {
   document.getElementById("det-status").textContent = q.claimed
     ? "Reward Claimed ✓"
     : q.completed
-    ? "Completed (Ready to Claim)"
-    : q.secondsDone > 0
-    ? `In Progress (${Math.round(pct)}% completed)`
-    : q.enrolled
-    ? "Accepted & Ready to Run"
-    : "Not Accepted Yet";
+      ? "Completed (Ready to Claim)"
+      : q.secondsDone > 0
+        ? `In Progress (${Math.round(pct)}% completed)`
+        : q.enrolled
+          ? "Accepted & Ready to Run"
+          : "Not Accepted Yet";
 
   const actionsEl = document.getElementById("det-actions");
   if (q.claimed) {
@@ -306,6 +321,22 @@ function renderQuests() {
     filtered = filtered.filter(q =>
       `${q.questName} ${q.appName} ${q.rewardName}`.toLowerCase().includes(searchQuery)
     );
+  }
+
+  const naBar = document.getElementById("not-accepted-bar");
+  const naBarText = document.getElementById("na-bar-text");
+  const acceptAllBtn = document.getElementById("accept-all-btn");
+  if (naBar && naBarText && acceptAllBtn) {
+    if (activeFilter === "available" && (filtered.length > 0 || isAcceptingAll)) {
+      naBar.style.display = "flex";
+      naBarText.textContent = `✦ ${filtered.length} unaccepted quest(s) ready to accept`;
+      if (!isAcceptingAll) {
+        acceptAllBtn.disabled = false;
+        acceptAllBtn.textContent = `✓ Accept All (${filtered.length})`;
+      }
+    } else {
+      naBar.style.display = "none";
+    }
   }
 
   if (filtered.length === 0) {
@@ -414,9 +445,69 @@ window.acceptQuest = async (questId) => {
   const q = allQuests.find(x => x.id === questId);
   addLog(`Accepting quest: ${q ? q.questName : questId}...`);
   try {
-    await invoke("accept_quest", { questId });
+    await invoke("accept_quest", { questId, skipRefresh: false });
   } catch (err) {
     addLog(`Accept quest error: ${err}`);
+  }
+};
+
+window.acceptAllQuests = async () => {
+  if (isAcceptingAll) return;
+  if (!(await ensureConnectedWithPermission())) return;
+
+  let targets = allQuests.filter(q => !q.enrolled && !q.completed && !q.expired);
+  if (searchQuery) {
+    targets = targets.filter(q =>
+      `${q.questName} ${q.appName} ${q.rewardName}`.toLowerCase().includes(searchQuery)
+    );
+  }
+  if (targets.length === 0) return;
+
+  isAcceptingAll = true;
+  const acceptAllBtn = document.getElementById("accept-all-btn");
+  if (acceptAllBtn) acceptAllBtn.disabled = true;
+
+  let acceptedOk = 0;
+  let skipped = 0;
+  addLog(`Starting Accept All for ${targets.length} quest(s) with rate-limit protection...`);
+
+  try {
+    for (let i = 0; i < targets.length; i++) {
+      const q = targets[i];
+      if (acceptAllBtn) {
+        acceptAllBtn.textContent = `⏳ Accepting ${i + 1} / ${targets.length}...`;
+      }
+      try {
+        const res = await invoke("accept_quest", { questId: q.id, skipRefresh: true });
+        if (res && res.ok) {
+          q.enrolled = true;
+          acceptedOk += 1;
+          addLog(`Accepted (${i + 1}/${targets.length}): ${q.questName}`);
+          renderQuests();
+        } else {
+          skipped += 1;
+          addLog(`Skipped ${q.questName}: ${res?.message || "Needs manual confirmation"}`);
+          if (res?.rateLimited) {
+            await new Promise(r => setTimeout(r, 3000));
+          }
+        }
+      } catch (err) {
+        skipped += 1;
+        addLog(`Accept error (${q.questName}): ${err}`);
+      }
+
+      if (i < targets.length - 1) {
+        const delayMs = 1200 + Math.floor(Math.random() * 400);
+        await new Promise(r => setTimeout(r, delayMs));
+      }
+    }
+  } finally {
+    isAcceptingAll = false;
+    try {
+      await invoke("refresh_quests", { silent: true });
+    } catch (_) { }
+    addLog(`Accept All finished: ${acceptedOk} accepted, ${skipped} skipped.`);
+    renderQuests();
   }
 };
 
@@ -441,7 +532,7 @@ window.runSingleQuest = async (questId) => {
         liveDisplaySec = 0;
         liveTotalSec = 0;
         allQuests.forEach(item => { item.isRunning = false; });
-        try { await invoke("stop_quests"); } catch (_) {}
+        try { await invoke("stop_quests"); } catch (_) { }
         await new Promise(r => setTimeout(r, 350));
         await window.runSingleQuest(questId);
       }
@@ -759,7 +850,7 @@ restartDiscordBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.0.3 ready. Checking Discord connection...");
+  addLog("BELUGA v2.0.4 ready. Checking Discord connection...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
@@ -799,7 +890,7 @@ async function checkForGitHubUpdates() {
       showUpdatePopup(info);
       addLog(`GitHub update available: v${info.latestVersion} (manual update ready).`);
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 setTimeout(checkForGitHubUpdates, 1200);

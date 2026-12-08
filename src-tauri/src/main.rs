@@ -1329,13 +1329,19 @@ async fn open_quest_in_discord(state: State<'_, AppState>, quest_id: String) -> 
 }
 
 #[tauri::command]
-async fn accept_quest(app: AppHandle, state: State<'_, AppState>, quest_id: String) -> Result<String, String> {
+async fn accept_quest(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    quest_id: String,
+    skip_refresh: Option<bool>,
+) -> Result<Value, String> {
     let preferred = *state.active_port.lock().unwrap();
     let (_, ws_url) = find_ready_discord_ws(preferred)
         .await
         .ok_or_else(|| "Discord is not connected.".to_string())?;
 
     let clean_id = quest_id.replace('"', "");
+    let skip_fallback = skip_refresh.unwrap_or(false);
     let expr = format!(
         r#"(async () => {{
             try {{
@@ -1352,6 +1358,7 @@ async fn accept_quest(app: AppHandle, state: State<'_, AppState>, quest_id: Stri
                 }}
 
                 const qId = "{0}";
+                const skipFallback = {1};
                 const existing = QuestsStore.getQuest(qId);
                 if (existing?.userStatus?.enrolledAt) {{
                     return JSON.stringify({{ ok: true, message: "Quest is already accepted." }});
@@ -1364,44 +1371,65 @@ async fn accept_quest(app: AppHandle, state: State<'_, AppState>, quest_id: Stri
                     {{}}
                 ];
                 let lastErr = "";
+                let hitRateLimit = false;
+
                 for (const body of bodies) {{
-                    try {{
-                        const res = await api.post({{
-                            url: `/quests/${{qId}}/enroll`,
-                            body
-                        }});
-                        const userStatus = res?.body?.user_status ?? res?.body;
-                        if (userStatus && FluxDispatcher) {{
-                            FluxDispatcher.dispatch({{
-                                type: "QUESTS_USER_STATUS_UPDATE",
-                                user_status: userStatus
+                    for (let attempt = 0; attempt < 2; attempt++) {{
+                        try {{
+                            const res = await api.post({{
+                                url: `/quests/${{qId}}/enroll`,
+                                body
                             }});
+                            const userStatus = res?.body?.user_status ?? res?.body;
+                            if (userStatus && FluxDispatcher) {{
+                                FluxDispatcher.dispatch({{
+                                    type: "QUESTS_USER_STATUS_UPDATE",
+                                    user_status: userStatus
+                                }});
+                            }}
+                            await new Promise(r => setTimeout(r, 250));
+                            const updated = QuestsStore.getQuest(qId);
+                            if (userStatus?.enrolled_at || updated?.userStatus?.enrolledAt) {{
+                                return JSON.stringify({{ ok: true, message: "Quest accepted!" }});
+                            }}
+                            break;
+                        }} catch (err) {{
+                            const status = err?.status || err?.body?.code;
+                            const retryAfter = Number(err?.body?.retry_after || 0);
+                            if (status === 429 || retryAfter > 0) {{
+                                hitRateLimit = true;
+                                const waitMs = Math.min(12000, Math.max(1500, Math.ceil((retryAfter || 2) * 1000) + 400));
+                                await new Promise(r => setTimeout(r, waitMs));
+                                continue;
+                            }}
+                            lastErr = err?.body?.message || err?.message || String(err);
+                            break;
                         }}
-                        await new Promise(r => setTimeout(r, 250));
-                        const updated = QuestsStore.getQuest(qId);
-                        if (userStatus?.enrolled_at || updated?.userStatus?.enrolledAt) {{
-                            return JSON.stringify({{ ok: true, message: "Quest accepted!" }});
-                        }}
-                    }} catch (err) {{
-                        lastErr = err?.body?.message || err?.message || String(err);
                     }}
+                    if (hitRateLimit) break;
                 }}
 
-                try {{
-                    if (FluxDispatcher) FluxDispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: qId }});
-                    window.location.hash = "\x23/quests/" + qId;
-                }} catch (_) {{}}
+                if (!skipFallback) {{
+                    try {{
+                        if (FluxDispatcher) FluxDispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: qId }});
+                        window.location.hash = "\x23/quests/" + qId;
+                    }} catch (_) {{}}
+                }}
 
                 return JSON.stringify({{
                     ok: false,
-                    fallbackOpened: true,
-                    message: lastErr ? `Opened in Discord (${{lastErr}})` : "Opened in Discord to confirm acceptance."
+                    rateLimited: hitRateLimit,
+                    fallbackOpened: !skipFallback,
+                    message: hitRateLimit
+                        ? "Rate limited by Discord — paused briefly."
+                        : (lastErr ? `Needs confirmation in Discord (${{lastErr}})` : "Needs confirmation in Discord.")
                 }});
             }} catch (e) {{
                 return JSON.stringify({{ ok: false, message: e?.message || String(e) }});
             }}
         }})()"#,
-        clean_id
+        clean_id,
+        if skip_fallback { "true" } else { "false" }
     );
 
     let raw = eval_and_get_str(&ws_url, &expr, true).await?;
@@ -1412,19 +1440,21 @@ async fn accept_quest(app: AppHandle, state: State<'_, AppState>, quest_id: Stri
         .unwrap_or("Accept check finished.")
         .to_string();
 
-    let _ = app.emit(
-        "studio-event",
-        StudioEvent {
-            kind: "LOG_ONLY".into(),
-            log: Some(msg.clone()),
-            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-            running: None, state_label: None, detail: None, connected: None, port: None, label: None,
-        },
-    );
+    if !skip_fallback {
+        let _ = app.emit(
+            "studio-event",
+            StudioEvent {
+                kind: "LOG_ONLY".into(),
+                log: Some(msg),
+                quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
+                proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
+                running: None, state_label: None, detail: None, connected: None, port: None, label: None,
+            },
+        );
+        let _ = refresh_quests(app, state, Some(true)).await;
+    }
 
-    let _ = refresh_quests(app, state, Some(true)).await;
-    Ok(msg)
+    Ok(parsed)
 }
 
 #[tauri::command]
