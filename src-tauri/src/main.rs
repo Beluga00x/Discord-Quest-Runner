@@ -36,6 +36,8 @@ struct AppState {
     last_sync_at: AsyncMutex<Option<std::time::Instant>>,
     discovered_accounts: AsyncMutex<Vec<(AccountSummary, String)>>,
     sync_lock: AsyncMutex<()>,
+    rate_limit_until: AsyncMutex<Option<std::time::Instant>>,
+    last_quests_json: AsyncMutex<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -650,10 +652,10 @@ async fn refresh_quests(
         );
     }
 
-    // Throttle background silent polls to once every 12 seconds unless account just switched
+    // Respect silent 429 rate-limit backoff if Discord temporarily throttles 1s polling
     if is_silent && !account_switched {
-        if let Some(last) = *state.last_sync_at.lock().await {
-            if last.elapsed() < Duration::from_secs(12) {
+        if let Some(until) = *state.rate_limit_until.lock().await {
+            if std::time::Instant::now() < until {
                 return Ok(());
             }
         }
@@ -661,14 +663,15 @@ async fn refresh_quests(
 
     let _sync_guard = state.sync_lock.lock().await;
 
-    // If startup prefetch just fetched quests < 4s ago, emit cached quests immediately (0ms!)
-    if !account_switched {
+    // On initial launch, if startup prefetch just fetched quests (< 2s ago) and we haven't emitted yet, emit immediately (0ms!)
+    if !account_switched && state.last_quests_json.lock().await.is_empty() {
         if let Some(last) = *state.last_sync_at.lock().await {
             if last.elapsed() < Duration::from_secs(4) {
                 let cached = state.cached_quests.lock().await.clone();
                 if !cached.is_empty() {
                     let count = cached.len();
                     let quests_val = serde_json::to_value(&cached).unwrap_or_else(|_| json!([]));
+                    *state.last_quests_json.lock().await = quests_val.to_string();
                     let user_val = serde_json::to_value(&user).ok();
                     let _ = app.emit(
                         "studio-event",
@@ -694,6 +697,14 @@ async fn refresh_quests(
 
     let quests = match fetch_quests(&state.http, &token, bn).await {
         Ok(q) => q,
+        Err(ApiError::RateLimited { retry_after }) => {
+            *state.rate_limit_until.lock().await =
+                Some(std::time::Instant::now() + Duration::from_secs_f64(retry_after.max(1.5)));
+            if is_silent {
+                return Ok(());
+            }
+            return Err(format!("Rate limited by Discord ({:.1}s)", retry_after));
+        }
         Err(ApiError::Unauthorized) => {
             let (new_tok, new_usr, new_bn) = ensure_authenticated(&state, true).await?;
             token = new_tok;
@@ -705,28 +716,42 @@ async fn refresh_quests(
         Err(e) => return Err(e.to_string()),
     };
 
+    *state.rate_limit_until.lock().await = None;
     *state.last_sync_at.lock().await = Some(std::time::Instant::now());
     *state.cached_quests.lock().await = quests.clone();
     let count = quests.len();
     let quests_val = serde_json::to_value(&quests).unwrap_or_else(|_| json!([]));
+    let quests_str = quests_val.to_string();
     let user_val = serde_json::to_value(&user).ok();
 
-    let _ = app.emit(
-        "studio-event",
-        StudioEvent {
-            kind: "QUEST_LIST".into(),
-            quests: Some(quests_val),
-            user: user_val,
-            connected: Some(true),
-            port: Some(443),
-            log: if is_silent {
-                None
-            } else {
-                Some(format!("Synced {} quest(s) via Discord API.", count))
+    let changed = {
+        let mut prev_json = state.last_quests_json.lock().await;
+        if *prev_json != quests_str || account_switched || !is_silent {
+            *prev_json = quests_str;
+            true
+        } else {
+            false
+        }
+    };
+
+    if changed {
+        let _ = app.emit(
+            "studio-event",
+            StudioEvent {
+                kind: "QUEST_LIST".into(),
+                quests: Some(quests_val),
+                user: user_val,
+                connected: Some(true),
+                port: Some(443),
+                log: if is_silent {
+                    None
+                } else {
+                    Some(format!("Synced {} quest(s) via Discord API.", count))
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        },
-    );
+        );
+    }
 
     Ok(())
 }
@@ -1402,6 +1427,8 @@ fn main() {
             last_sync_at: AsyncMutex::new(None),
             discovered_accounts: AsyncMutex::new(Vec::new()),
             sync_lock: AsyncMutex::new(()),
+            rate_limit_until: AsyncMutex::new(None),
+            last_quests_json: AsyncMutex::new(String::new()),
         })
         .manage(updater::UpdaterState::default())
         .setup(|app| {

@@ -12,6 +12,7 @@ let isAcceptingAll = false;
 let lockedTargetQuestId = null;
 let pendingRestartAction = null;
 let lastQuestSignature = "";
+let lastActiveUserId = "";
 let detectedChannel = "";
 let detectedUsername = "";
 
@@ -651,6 +652,11 @@ listen("studio-event", (event) => {
       brandNameEl.textContent = data.user.username;
       brandNameEl.title = data.user.handle ? `${data.user.username} (@${data.user.handle})` : data.user.username;
     }
+    if (data.user?.id && data.user.id !== lastActiveUserId) {
+      const switched = Boolean(lastActiveUserId);
+      lastActiveUserId = data.user.id;
+      if (switched) loadAccountsPanel();
+    }
     const newList = data.quests.map(q => {
       if (isRunnerActive && q.id === activeQuestId && !q.completed) {
         q.isRunning = true;
@@ -1032,7 +1038,6 @@ try {
 } catch (_) { }
 
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.0.6 ready. Detecting Discord / Phoenix session...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
@@ -1042,14 +1047,12 @@ window.addEventListener("DOMContentLoaded", async () => {
       connText.textContent = `Connected • ${label}`;
       if (setActiveInfo) setActiveInfo.textContent = label;
       if (setClientBadge && status.channel) setClientBadge.textContent = status.channel.toUpperCase();
-      addLog(`Connected (${label}). Syncing quests...`);
-      await invoke("refresh_quests");
+      await invoke("refresh_quests", { silent: true });
       setTimeout(loadAccountsPanel, 80);
     } else {
       connDot.className = "status-dot amber";
       connText.textContent = "Not Connected";
       updateSmartGuide();
-      addLog("No active Discord / Phoenix session found. Click '↻ Re-Scan' or '⚙' to set a token.");
     }
   } catch (err) {
     addLog(`Startup check error: ${err}`);
@@ -1319,4 +1322,4 @@ async function runAutoSyncTick() {
   }
 }
 
-setInterval(runAutoSyncTick, 3000);
+setInterval(runAutoSyncTick, 1000);
