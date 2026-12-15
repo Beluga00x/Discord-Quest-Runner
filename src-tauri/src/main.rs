@@ -38,6 +38,8 @@ struct AppState {
     sync_lock: AsyncMutex<()>,
     rate_limit_until: AsyncMutex<Option<std::time::Instant>>,
     last_quests_json: AsyncMutex<String>,
+    runner_handle: AsyncMutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    active_heartbeat: AsyncMutex<Option<(String, Value)>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -302,6 +304,20 @@ async fn clear_gateway_session(state: &AppState) {
     let gw = state.gateway.lock().await.take();
     if let Some(session) = gw {
         session.clear_presence_and_close().await;
+    }
+}
+
+async fn send_terminal_heartbeat_if_active(state: &AppState) {
+    let active = state.active_heartbeat.lock().await.take();
+    if let Some((quest_id, mut payload)) = active {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("terminal".into(), Value::Bool(true));
+        }
+        let token = state.token.lock().await.clone();
+        if let Some(tok) = token {
+            let bn = get_build_number(state).await;
+            let _ = send_quest_heartbeat(&state.http, &tok, bn, &quest_id, &payload).await;
+        }
     }
 }
 
@@ -1020,6 +1036,10 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     state.run_generation.fetch_add(1, Ordering::Relaxed);
     state.is_running.store(false, Ordering::Relaxed);
     state.is_paused.store(false, Ordering::Relaxed);
+    if let Some(handle) = state.runner_handle.lock().await.take() {
+        handle.abort();
+    }
+    send_terminal_heartbeat_if_active(&state).await;
     clear_gateway_session(&state).await;
 
     let _ = app.emit(
@@ -1133,7 +1153,11 @@ async fn run_quests(
     let http = state.http.clone();
     let app_clone = app.clone();
 
-    tauri::async_runtime::spawn(async move {
+    if let Some(prev) = state.runner_handle.lock().await.take() {
+        prev.abort();
+    }
+
+    let handle = tauri::async_runtime::spawn(async move {
         let total = queue.len();
         let _ = app_clone.emit(
             "studio-event",
@@ -1462,6 +1486,8 @@ async fn run_quests(
                         _ => json!({ "terminal": is_terminal }),
                     };
 
+                    *state_handle.active_heartbeat.lock().await = Some((q.id.clone(), payload.clone()));
+
                     match send_quest_heartbeat(&http, &token, bn, &q.id, &payload).await {
                         Ok(res) => {
                             err_streak = 0;
@@ -1559,12 +1585,13 @@ async fn run_quests(
                         }
                     }
 
-                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 20_000).await {
+                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 15_000).await {
                         stopped_by_user = true;
                         break;
                     }
                 }
 
+                *state_handle.active_heartbeat.lock().await = None;
                 clear_gateway_session(&state_handle).await;
             }
 
@@ -1641,6 +1668,7 @@ async fn run_quests(
         }
     });
 
+    *state.runner_handle.lock().await = Some(handle);
     Ok(())
 }
 
@@ -1673,6 +1701,8 @@ fn main() {
             sync_lock: AsyncMutex::new(()),
             rate_limit_until: AsyncMutex::new(None),
             last_quests_json: AsyncMutex::new(String::new()),
+            runner_handle: AsyncMutex::new(None),
+            active_heartbeat: AsyncMutex::new(None),
         })
         .manage(updater::UpdaterState::default())
         .setup(|app| {
@@ -1717,29 +1747,44 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
+                let was_running = state.is_running.swap(false, Ordering::Relaxed);
                 state.run_generation.fetch_add(1, Ordering::Relaxed);
-                state.is_running.store(false, Ordering::Relaxed);
                 state.is_paused.store(false, Ordering::Relaxed);
+
+                if let Ok(mut guard) = state.runner_handle.try_lock() {
+                    if let Some(handle) = guard.take() {
+                        handle.abort();
+                    }
+                }
 
                 let has_gateway = state
                     .gateway
                     .try_lock()
                     .map(|g| g.is_some())
-                    .unwrap_or(false);
+                    .unwrap_or(was_running);
 
-                if has_gateway {
+                if was_running || has_gateway {
                     api.prevent_close();
                     let app_handle = window.app_handle().clone();
                     let _ = window.hide();
                     tauri::async_runtime::spawn(async move {
                         let st = app_handle.state::<AppState>();
+                        if let Some(handle) = st.runner_handle.lock().await.take() {
+                            handle.abort();
+                        }
                         let _ = tokio::time::timeout(
-                            Duration::from_millis(1500),
-                            clear_gateway_session(&st),
+                            Duration::from_millis(1400),
+                            async {
+                                send_terminal_heartbeat_if_active(&st).await;
+                                clear_gateway_session(&st).await;
+                            },
                         )
                         .await;
                         app_handle.exit(0);
+                        std::process::exit(0);
                     });
+                } else {
+                    window.app_handle().exit(0);
                 }
             }
         })

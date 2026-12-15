@@ -1,6 +1,6 @@
 [package]
 name = "discord-quest-runner"
-version = "2.0.7"
+version = "2.0.8"
 description = "NekoQuest - Real-Time Synced Discord Quest Automator"
 authors = ["Beluga00x"]
 edition = "2021"

@@ -138,8 +138,8 @@ setInterval(() => {
   const q = allQuests.find(x => x.id === activeQuestId);
   if (!q || !q.isRunning || q.completed) return;
 
-  // Never drift more than 55s ahead of last confirmed Discord server value
-  const ceiling = Math.min(Math.max(0, liveTotalSec - 1), liveServerSec + 55);
+  // Never drift more than 14s ahead of last confirmed Discord server value
+  const ceiling = Math.min(Math.max(0, liveTotalSec - 1), liveServerSec + 14);
   if (liveDisplaySec < ceiling) {
     liveDisplaySec = Math.min(ceiling, liveDisplaySec + delta);
     const pct = (liveDisplaySec / liveTotalSec) * 100;
