@@ -1,45 +1,62 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+mod discord_api;
+mod session;
+mod updater;
+
+use discord_api::{
+    claim_quest_reward, enroll_quest, fetch_client_build_number, fetch_quests,
+    fetch_win32_exe_name, send_quest_heartbeat, send_video_progress, validate_token, ApiError,
+    DiscordUser, GatewaySession, ParsedQuest,
+};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::fs;
-use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
-use winreg::enums::HKEY_CURRENT_USER;
-use winreg::RegKey;
+use tokio::sync::Mutex as AsyncMutex;
 
-const GAME_STUB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/game_stub.exe"));
-
-const CANDIDATE_PORTS: [u16; 5] = [9222, 9223, 9229, 9333, 9444];
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const DETACHED_PROCESS: u32 = 0x00000008;
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
 
 struct AppState {
-    dummy_proc: Mutex<Option<Child>>,
-    dummy_dir: Mutex<Option<PathBuf>>,
-    active_port: Mutex<u16>,
-    is_running: Mutex<bool>,
-    run_generation: Mutex<u64>,
-    github_etag: Mutex<Option<String>>,
-    github_cached_json: Mutex<Option<Value>>,
+    http: reqwest::Client,
+    token: AsyncMutex<Option<String>>,
+    user: AsyncMutex<Option<DiscordUser>>,
+    build_number: AsyncMutex<Option<u64>>,
+    is_running: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
+    run_generation: Arc<AtomicU64>,
+    gateway: AsyncMutex<Option<Arc<GatewaySession>>>,
+    cached_quests: AsyncMutex<Vec<ParsedQuest>>,
+    leveldb_fp: AsyncMutex<Option<u64>>,
+    client_channel: AsyncMutex<String>,
+    last_sync_at: AsyncMutex<Option<std::time::Instant>>,
+    discovered_accounts: AsyncMutex<Vec<(AccountSummary, String)>>,
+    sync_lock: AsyncMutex<()>,
+}
+
+#[derive(Clone, Serialize)]
+struct AccountSummary {
+    id: String,
+    username: String,
+    handle: String,
+    avatar: String,
+    channel: String,
+    active: bool,
 }
 
 #[derive(Serialize)]
 struct ConnectionStatus {
     connected: bool,
     port: u16,
+    channel: String,
+    username: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize)]
 struct StudioEvent {
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,1272 +99,650 @@ struct StudioEvent {
     log: Option<String>,
 }
 
-const SCRIPT_READ_QUESTS: &str = r#"
-(() => {
-    try {
-        if (typeof webpackChunkdiscord_app === "undefined") {
-            return JSON.stringify({ ok: false, loading: true, error: "Discord webpack still loading" });
-        }
-        delete window.$;
-        let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
-        webpackChunkdiscord_app.pop();
-
-        let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
-        if (!QuestsStore || !QuestsStore.quests) {
-            return JSON.stringify({ ok: false, loading: true, error: "QuestsStore still loading" });
-        }
-
-        const supportedTasks = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY"];
-        const now = Date.now();
-        const list = [];
-
-        for (const q of QuestsStore.quests.values()) {
-            const taskConfig = q.config?.taskConfig ?? q.config?.taskConfigV2;
-            if (!taskConfig?.tasks) continue;
-            const taskType = supportedTasks.find(t => taskConfig.tasks[t] != null);
-            if (!taskType) continue;
-
-            const taskData = taskConfig.tasks[taskType];
-            const appId = String(q.config?.application?.id ?? taskData.applications?.[0]?.id ?? "");
-            const appName = q.config?.application?.name ?? q.config?.messages?.questName ?? "Game";
-            const rewardObj = q.config?.rewardsConfig?.rewards?.[0] ?? q.config?.rewards?.[0];
-            const rewardName = rewardObj?.messages?.name ?? rewardObj?.messages?.nameWithArticle ?? "Discord Reward";
-            const description = q.config?.messages?.questDescription ?? q.config?.messages?.taskDescription ?? "";
-            const secondsNeeded = Number(taskData.target ?? 0);
-
-            // Read progress across all Discord schema versions (v1 streamProgressSeconds + v2 progress map)
-            let secondsDone = Number(q.userStatus?.progress?.[taskType]?.value ?? 0);
-            if (secondsDone === 0 && q.userStatus?.progress) {
-                const firstProg = Object.values(q.userStatus.progress)[0];
-                if (firstProg && typeof firstProg.value === "number") {
-                    secondsDone = Number(firstProg.value);
-                }
-            }
-            if (secondsDone === 0 && typeof q.userStatus?.streamProgressSeconds === "number") {
-                secondsDone = Number(q.userStatus.streamProgressSeconds);
-            }
-
-            const expiresMs = new Date(q.config?.expiresAt).getTime();
-            const expired = expiresMs <= now;
-            const enrolled = Boolean(q.userStatus?.enrolledAt);
-            const completed = Boolean(q.userStatus?.completedAt) || (secondsNeeded > 0 && secondsDone >= secondsNeeded);
-            const claimed = Boolean(q.userStatus?.claimedAt);
-
-            let expiresLabel = "";
-            try {
-                expiresLabel = new Date(expiresMs).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-            } catch (_) {}
-
-            list.push({
-                id: String(q.id),
-                questName: q.config?.messages?.questName ?? appName,
-                appId,
-                appName,
-                rewardName,
-                description,
-                taskType,
-                secondsNeeded,
-                secondsDone,
-                enrolled,
-                completed,
-                claimed,
-                expired,
-                expiresLabel,
-                isRunning: false
-            });
-        }
-
-        let currentUser = null;
-        for (const modWrap of Object.values(wpRequire.c)) {
-            try {
-                const ex = modWrap?.exports;
-                if (!ex) continue;
-                for (const cand of [ex.default, ex.A, ex.Z, ex.Ay, ex]) {
-                    if (cand && typeof cand.getCurrentUser === "function" && typeof cand.getUser === "function") {
-                        const u = cand.getCurrentUser();
-                        if (u && (u.username || u.globalName)) {
-                            currentUser = u;
-                            break;
-                        }
-                    }
-                }
-                if (currentUser) break;
-            } catch (_) {}
-        }
-        if (!currentUser) {
-            for (const modWrap of Object.values(wpRequire.c)) {
-                try {
-                    const ex = modWrap?.exports;
-                    if (!ex) continue;
-                    for (const cand of [ex.default, ex.A, ex.Z, ex.Ay, ex]) {
-                        if (cand && typeof cand.getCurrentUser === "function") {
-                            const u = cand.getCurrentUser();
-                            if (u && u.id && (u.username || u.globalName)) {
-                                currentUser = u;
-                                break;
-                            }
-                        }
-                    }
-                    if (currentUser) break;
-                } catch (_) {}
-            }
-        }
-        const userInfo = currentUser ? {
-            username: currentUser.globalName || currentUser.username || "",
-            handle: currentUser.username || "",
-            id: String(currentUser.id || ""),
-            avatar: currentUser.avatar ? String(currentUser.avatar) : ""
-        } : null;
-
-        return JSON.stringify({ ok: true, quests: list, user: userInfo });
-    } catch (e) {
-        return JSON.stringify({ ok: false, loading: true, error: e?.message || String(e) });
-    }
-})()
-"#;
-
-const SCRIPT_CLAIM_HELPER: &str = r#"
-window.__studioClaimQuest = async (q, api, wpRequire) => {
-    const qId = String(q.id);
-    let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
-    let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
-
-    if (QuestsStore?.getQuest(qId)?.userStatus?.claimedAt) {
-        return { ok: true, method: "already_claimed" };
-    }
-
-    const rewards = q.config?.rewardsConfig?.rewards ?? q.config?.rewards ?? [];
-    const platforms = rewards[0]?.platforms ?? q.config?.rewardsConfig?.platforms ?? [0];
-    const plat = Array.isArray(platforms) && platforms.length > 0 ? platforms[0] : 0;
-
-    const bodies = [
-        { platform: plat, location: 11 },
-        { platform: 0, location: 11 },
-        { platform: 0, location: 1 },
-        { platform: 0 }
-    ];
-
-    let lastErr = "";
-    for (const body of bodies) {
-        try {
-            const res = await api.post({
-                url: `/quests/${qId}/claim-reward`,
-                body
-            });
-            if (res?.body?.user_status && FluxDispatcher) {
-                FluxDispatcher.dispatch({
-                    type: "QUESTS_USER_STATUS_UPDATE",
-                    user_status: res.body.user_status
-                });
-            }
-            await new Promise(r => setTimeout(r, 400));
-            const updated = QuestsStore?.getQuest(qId);
-            if (res?.body?.user_status?.claimed_at || updated?.userStatus?.claimedAt) {
-                return { ok: true, method: "api" };
-            }
-        } catch (e) {
-            lastErr = e?.body?.message || e?.message || String(e);
-        }
-    }
-
-    try {
-        if (FluxDispatcher) {
-            FluxDispatcher.dispatch({ type: "QUESTS_SELECT_QUEST", questId: qId });
-        }
-        window.location.hash = `#/quests/${qId}`;
-    } catch (_) {}
-
-    return { ok: false, reason: lastErr || "Interactive confirmation required in Discord" };
-};
-"#;
-
-const SCRIPT_CLAIM_QUESTS: &str = r#"
-(async (targetId) => {
-    try {
-        delete window.$;
-        let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
-        webpackChunkdiscord_app.pop();
-
-        let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
-        let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
-        if (!QuestsStore || !api) return JSON.stringify({ ok: false, message: "Modules not ready" });
-
-        const targets = [...QuestsStore.quests.values()].filter(q => {
-            if (targetId && String(q.id) !== String(targetId)) return false;
-            return q.userStatus?.completedAt && !q.userStatus?.claimedAt;
-        });
-
-        if (targets.length === 0) {
-            return JSON.stringify({ ok: true, claimedIds: [], message: "No unclaimed completed quests found." });
-        }
-
-        let claimedIds = [];
-        let openedDetails = [];
-        for (const q of targets) {
-            const res = await window.__studioClaimQuest(q, api, wpRequire);
-            if (res.ok) {
-                claimedIds.push(String(q.id));
-            } else {
-                const name = q.config?.messages?.questName || String(q.id);
-                openedDetails.push(`${name} (${res.reason})`);
-            }
-        }
-
-        const msg = claimedIds.length > 0
-            ? `Verified & claimed ${claimedIds.length} reward(s)!`
-            : `Opened in Discord to complete claim: ${openedDetails.join("; ")}`;
-        return JSON.stringify({ ok: claimedIds.length > 0, claimedIds, message: msg });
-    } catch (e) {
-        return JSON.stringify({ ok: false, message: e?.message || String(e) });
-    }
-})
-"#;
-
-fn build_runner_js(target_quest_id: Option<&str>, auto_claim: bool) -> String {
-    let target_lit = match target_quest_id {
-        Some(id) => format!("\"{}\"", id.replace('"', "")),
-        None => "null".to_string(),
-    };
-    let claim_lit = if auto_claim { "true" } else { "false" };
-
-    format!(
-        r#"
-{SCRIPT_CLAIM_HELPER}
-(async () => {{
-    const TARGET_ID = {target_lit};
-    const AUTO_CLAIM = {claim_lit};
-
-    // Always clear stale event queue before starting so old Stop events never replay!
-    window.__studioEventQueue = [];
-    const emitStudio = (payload) => {{
-        if (!Array.isArray(window.__studioEventQueue)) window.__studioEventQueue = [];
-        window.__studioEventQueue.push(payload);
-    }};
-
-    if (typeof window.__stopStudioRunner === "function") {{
-        try {{ window.__stopStudioRunner(); }} catch (_) {{}}
-    }}
-    const RUN_TOKEN = String(Date.now()) + "_" + String(Math.random());
-    window.__studioRunToken = RUN_TOKEN;
-    window.__studioRunnerActive = true;
-    window.__studioCancelled = false;
-    window.__studioActiveCleanup = null;
-
-    window.__stopStudioRunner = () => {{
-        window.__studioCancelled = true;
-        if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }}
-        if (typeof window.__studioActiveCleanup === "function") {{
-            try {{ window.__studioActiveCleanup(); }} catch (_) {{}}
-            window.__studioActiveCleanup = null;
-        }}
-        window.__studioEventQueue = [];
-    }};
-
-    try {{
-        delete window.$;
-        let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {{}}, r => r]);
-        webpackChunkdiscord_app.pop();
-
-        let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
-        let RunningGameStore = Object.values(wpRequire.c).find(x => x?.exports?.Ay?.getRunningGames)?.exports?.Ay;
-        let ChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getAllThreadsForParent)?.exports?.A;
-        let GuildChannelStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getSFWDefaultChannel)?.exports?.A;
-        let ApplicationStreamingStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getStreamerActiveStreamMetadata)?.exports?.A;
-        let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
-        let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
-
-        if (!QuestsStore || !FluxDispatcher || !api) {{
-            if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }}
-            emitStudio({{ kind: "STATE", running: false, stateLabel: "Error", remainingCount: 0, detail: "Discord modules not ready. Wait 3 seconds and try again.", log: "Discord modules not ready yet." }});
-            return;
-        }}
-
-        const supportedTasks = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP", "PLAY_ACTIVITY"];
-        const isVideoQuestObj = (q) => {{
-            const tc = q.config?.taskConfig ?? q.config?.taskConfigV2;
-            return tc?.tasks?.WATCH_VIDEO != null || tc?.tasks?.WATCH_VIDEO_ON_MOBILE != null;
-        }};
-        const queue = [...QuestsStore.quests.values()].filter(q => {{
-            if (TARGET_ID && String(q.id) !== TARGET_ID) return false;
-            if (!TARGET_ID && !q.userStatus?.enrolledAt && !isVideoQuestObj(q)) return false;
-            if (q.userStatus?.completedAt) return false;
-            if (new Date(q.config.expiresAt).getTime() <= Date.now()) return false;
-            const tc = q.config.taskConfig ?? q.config.taskConfigV2;
-            return supportedTasks.some(t => tc?.tasks?.[t] != null);
-        }});
-
-        if (queue.length === 0) {{
-            if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }}
-            emitStudio({{ kind: "STATE", running: false, stateLabel: "Idle", remainingCount: 0, detail: "No runnable quests in queue. Accept a game/stream quest in Discord first.", log: "No eligible quests found." }});
-            return;
-        }}
-
-        emitStudio({{ kind: "STATE", running: true, stateLabel: "Running", remainingCount: queue.length, detail: `Queued ${{queue.length}} quest(s)...`, log: `Queued ${{queue.length}} quest(s).` }});
-
-        const claimReward = async (questObj, questName) => {{
-            if (!AUTO_CLAIM) return;
-            try {{
-                const liveQ = QuestsStore.getQuest(questObj.id) || questObj;
-                const res = await window.__studioClaimQuest(liveQ, api, wpRequire);
-                if (res.ok) {{
-                    emitStudio({{ kind: "PROGRESS", questId: String(questObj.id), completed: true, claimed: true, log: `Claimed reward for: ${{questName}}` }});
-                }} else {{
-                    emitStudio({{ kind: "PROGRESS", questId: String(questObj.id), completed: true, claimed: false, log: `Completed ${{questName}} — opened in Discord (${{res.reason}}).` }});
-                }}
-            }} catch (_) {{
-                emitStudio({{ kind: "PROGRESS", questId: String(questObj.id), completed: true, claimed: false, log: `Completed ${{questName}} (claim manually in Discord).` }});
-            }}
-        }};
-
-        for (let idx = 0; idx < queue.length; idx++) {{
-            if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) break;
-
-            const quest = queue[idx];
-            const remainingCount = queue.length - idx;
-            const questId = String(quest.id);
-            const questName = quest.config.messages.questName;
-            const tc = quest.config.taskConfig ?? quest.config.taskConfigV2;
-            const taskType = supportedTasks.find(t => tc.tasks[t] != null);
-            const taskData = tc.tasks[taskType];
-            const appId = String(quest.config.application?.id ?? taskData.applications?.[0]?.id ?? "");
-            const appName = quest.config.application?.name ?? questName;
-            const secondsNeeded = Number(taskData.target);
-
-            const readQuestSeconds = (st) => {{
-                if (!st) return 0;
-                let v = Number(st.progress?.[taskType]?.value ?? 0);
-                if (v === 0 && st.progress) {{
-                    const first = Object.values(st.progress)[0];
-                    if (first && typeof first.value === "number") v = Number(first.value);
-                }}
-                if (v === 0 && typeof st.streamProgressSeconds === "number") {{
-                    v = Number(st.streamProgressSeconds);
-                }}
-                return v;
-            }};
-
-            let secondsDone = readQuestSeconds(quest.userStatus);
-
-            emitStudio({{
-                kind: "PROGRESS",
-                questId,
-                secondsDone,
-                remainingCount,
-                completed: false,
-                detail: secondsDone > 0
-                    ? `Resuming ${{questName}} from ${{secondsDone}}s / ${{secondsNeeded}}s...`
-                    : `Starting quest ${{idx + 1}} of ${{queue.length}}: ${{questName}}...`
-            }});
-
-            try {{
-                if (taskType === "PLAY_ON_DESKTOP") {{
-                    window.__nativeGamePid = null;
-                    window.__nativeGameExe = null;
-                    emitStudio({{
-                        kind: "SPAWN_NATIVE_GAME",
-                        questId,
-                        appId,
-                        appName,
-                        secondsDone,
-                        log: `Starting native Win32 process for ${{appName}} (ID: ${{appId}})...`
-                    }});
-
-                    for (let w = 0; w < 24; w++) {{
-                        if (window.__nativeGamePid || window.__studioCancelled) break;
-                        await new Promise(r => setTimeout(r, 500));
-                    }}
-
-                    if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) break;
-
-                    let restoreGameStore = null;
-                    if (RunningGameStore && typeof DiscordNative !== "undefined") {{
-                        try {{
-                            let exeName = window.__nativeGameExe || `${{appName.replace(/[\/\\:*?"<>|]/g, "")}}.exe`;
-                            try {{
-                                const pubRes = await api.get({{ url: `/applications/public?application_ids=${{appId}}` }});
-                                const winExe = pubRes?.body?.[0]?.executables?.find(x => x.os === "win32" && !x.is_launcher)?.name
-                                    ?? pubRes?.body?.[0]?.executables?.find(x => x.os === "win32")?.name;
-                                if (winExe) exeName = winExe.replace(/^>/, "").trim();
-                            }} catch (_) {{}}
-
-                            const realPid = Number(window.__nativeGamePid) || (Math.floor(Math.random() * 20000) + 4000);
-                            const fakeGame = {{
-                                cmdLine: `C:\\Program Files\\${{appName}}\\${{exeName}}`,
-                                exeName,
-                                exePath: `c:/program files/${{appName.toLowerCase()}}/${{exeName}}`,
-                                hidden: false,
-                                isLauncher: false,
-                                id: appId,
-                                name: appName,
-                                pid: realPid,
-                                pidPath: [realPid],
-                                processName: appName,
-                                start: Date.now(),
-                            }};
-                            const prevGames = RunningGameStore.getRunningGames();
-                            const nextGames = [...prevGames.filter(g => String(g.id) !== appId), fakeGame];
-                            const origGetRunning = RunningGameStore.getRunningGames;
-                            const origGetForPid = RunningGameStore.getGameForPID;
-                            RunningGameStore.getRunningGames = () => nextGames;
-                            RunningGameStore.getGameForPID = (p) => nextGames.find(x => x.pid === p);
-                            FluxDispatcher.dispatch({{
-                                type: "RUNNING_GAMES_CHANGE",
-                                removed: [],
-                                added: [fakeGame],
-                                games: nextGames
-                            }});
-                            restoreGameStore = () => {{
-                                RunningGameStore.getRunningGames = origGetRunning;
-                                RunningGameStore.getGameForPID = origGetForPid;
-                                FluxDispatcher.dispatch({{
-                                    type: "RUNNING_GAMES_CHANGE",
-                                    removed: [fakeGame],
-                                    added: [],
-                                    games: prevGames
-                                }});
-                            }};
-                        }} catch (_) {{}}
-                    }}
-
-                    await new Promise((resolve) => {{
-                        let done = false;
-                        const cleanup = () => {{
-                            if (done) return;
-                            done = true;
-                            clearInterval(checkTimer);
-                            FluxDispatcher.unsubscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
-                            FluxDispatcher.unsubscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
-                            if (restoreGameStore) {{
-                                try {{ restoreGameStore(); }} catch (_) {{}}
-                            }}
-                            window.__studioActiveCleanup = null;
-                            resolve();
-                        }};
-                        window.__studioActiveCleanup = cleanup;
-
-                        const syncFromDiscord = (statusObj) => {{
-                            if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) {{ cleanup(); return; }}
-                            const live = QuestsStore.getQuest(quest.id);
-                            const serverVal = Math.max(readQuestSeconds(statusObj), readQuestSeconds(live?.userStatus));
-                            if (serverVal > secondsDone) {{
-                                secondsDone = serverVal;
-                            }}
-                            const isDone = secondsDone >= secondsNeeded || Boolean(live?.userStatus?.completedAt);
-                            emitStudio({{
-                                kind: "PROGRESS",
-                                questId,
-                                secondsDone: isDone ? secondsNeeded : secondsDone,
-                                remainingCount,
-                                completed: isDone,
-                                detail: isDone
-                                    ? `Completed ${{questName}}!`
-                                    : `Playing ${{appName}} • Server synced: ${{secondsDone}}s / ${{secondsNeeded}}s`
-                            }});
-                            if (isDone) {{
-                                cleanup();
-                            }}
-                        }};
-
-                        const onHb = (d) => {{
-                            const hbId = d?.questId ?? d?.quest_id ?? d?.userStatus?.quest_id ?? d?.userStatus?.questId;
-                            if (hbId && String(hbId) !== questId) return;
-                            syncFromDiscord(d?.userStatus);
-                        }};
-                        const onStatus = (d) => {{
-                            const st = d?.user_status ?? d?.userStatus;
-                            const stId = st?.quest_id ?? st?.questId ?? d?.questId;
-                            if (stId && String(stId) !== questId) return;
-                            syncFromDiscord(st);
-                        }};
-                        FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
-                        FluxDispatcher.subscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
-
-                        const checkTimer = setInterval(() => syncFromDiscord(null), 2000);
-                    }});
-
-                    emitStudio({{ kind: "STOP_NATIVE_GAME", questId, log: `Stopped native process for ${{appName}}.` }});
-                    if (!window.__studioCancelled && window.__studioRunToken === RUN_TOKEN) {{
-                        await claimReward(quest, questName);
-                    }}
-
-                }} else if (taskType === "STREAM_ON_DESKTOP") {{
-                    let restoreStreamStore = null;
-                    if (ApplicationStreamingStore) {{
-                        try {{
-                            const realFn = ApplicationStreamingStore.getStreamerActiveStreamMetadata;
-                            ApplicationStreamingStore.getStreamerActiveStreamMetadata = () => ({{
-                                id: appId,
-                                pid: Math.floor(Math.random() * 20000) + 4000,
-                                sourceName: null
-                            }});
-                            restoreStreamStore = () => {{
-                                ApplicationStreamingStore.getStreamerActiveStreamMetadata = realFn;
-                            }};
-                        }} catch (_) {{}}
-                    }}
-
-                    await new Promise((resolve) => {{
-                        let done = false;
-                        const cleanup = () => {{
-                            if (done) return;
-                            done = true;
-                            clearInterval(checkTimer);
-                            FluxDispatcher.unsubscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
-                            FluxDispatcher.unsubscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
-                            if (restoreStreamStore) {{
-                                try {{ restoreStreamStore(); }} catch (_) {{}}
-                            }}
-                            window.__studioActiveCleanup = null;
-                            resolve();
-                        }};
-                        window.__studioActiveCleanup = cleanup;
-
-                        const syncFromDiscord = (statusObj) => {{
-                            if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) {{ cleanup(); return; }}
-                            const live = QuestsStore.getQuest(quest.id);
-                            const serverVal = Math.max(readQuestSeconds(statusObj), readQuestSeconds(live?.userStatus));
-                            if (serverVal > secondsDone) {{
-                                secondsDone = serverVal;
-                            }}
-                            const isDone = secondsDone >= secondsNeeded || Boolean(live?.userStatus?.completedAt);
-                            emitStudio({{
-                                kind: "PROGRESS",
-                                questId,
-                                secondsDone: isDone ? secondsNeeded : secondsDone,
-                                remainingCount,
-                                completed: isDone,
-                                detail: isDone
-                                    ? `Completed ${{questName}}!`
-                                    : `Streaming ${{appName}} • Server synced: ${{secondsDone}}s / ${{secondsNeeded}}s`
-                            }});
-                            if (isDone) {{
-                                cleanup();
-                            }}
-                        }};
-
-                        const onHb = (d) => {{
-                            const hbId = d?.questId ?? d?.quest_id ?? d?.userStatus?.quest_id ?? d?.userStatus?.questId;
-                            if (hbId && String(hbId) !== questId) return;
-                            syncFromDiscord(d?.userStatus);
-                        }};
-                        const onStatus = (d) => {{
-                            const st = d?.user_status ?? d?.userStatus;
-                            const stId = st?.quest_id ?? st?.questId ?? d?.questId;
-                            if (stId && String(stId) !== questId) return;
-                            syncFromDiscord(st);
-                        }};
-                        FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", onHb);
-                        FluxDispatcher.subscribe("QUESTS_USER_STATUS_UPDATE", onStatus);
-
-                        const checkTimer = setInterval(() => syncFromDiscord(null), 2000);
-                    }});
-
-                    if (!window.__studioCancelled && window.__studioRunToken === RUN_TOKEN) {{
-                        await claimReward(quest, questName);
-                    }}
-
-                }} else if (taskType === "WATCH_VIDEO" || taskType === "WATCH_VIDEO_ON_MOBILE") {{
-                    let enrolledAtMs = quest.userStatus?.enrolledAt ? new Date(quest.userStatus.enrolledAt).getTime() : 0;
-                    if (!enrolledAtMs) {{
-                        emitStudio({{
-                            kind: "PROGRESS",
-                            questId,
-                            secondsDone,
-                            remainingCount,
-                            completed: false,
-                            detail: `Auto-accepting video quest: ${{questName}}...`,
-                            log: `Auto-accepting video quest: ${{questName}}`
-                        }});
-
-                        const enrollBodies = [
-                            {{ location: 11, is_targeted: false }},
-                            {{ location: 11 }},
-                            {{ location: 1 }},
-                            {{}}
-                        ];
-                        let enrolledOk = false;
-                        let lastEnrollErr = "";
-                        for (const body of enrollBodies) {{
-                            try {{
-                                const eRes = await api.post({{
-                                    url: `/quests/${{questId}}/enroll`,
-                                    body
-                                }});
-                                const userStatus = eRes?.body?.user_status ?? eRes?.body;
-                                if (userStatus && FluxDispatcher) {{
-                                    FluxDispatcher.dispatch({{
-                                        type: "QUESTS_USER_STATUS_UPDATE",
-                                        user_status: userStatus
-                                    }});
-                                }}
-                                const enrolledIso = userStatus?.enrolled_at || QuestsStore.getQuest(questId)?.userStatus?.enrolledAt;
-                                if (enrolledIso) {{
-                                    enrolledAtMs = new Date(enrolledIso).getTime();
-                                    enrolledOk = true;
-                                    break;
-                                }}
-                            }} catch (err) {{
-                                lastEnrollErr = err?.body?.message || err?.message || String(err);
-                            }}
-                        }}
-
-                        if (!enrolledOk) {{
-                            await new Promise(r => setTimeout(r, 400));
-                            const liveQ = QuestsStore.getQuest(questId);
-                            if (liveQ?.userStatus?.enrolledAt) {{
-                                enrolledAtMs = new Date(liveQ.userStatus.enrolledAt).getTime();
-                                enrolledOk = true;
-                            }} else {{
-                                throw new Error(lastEnrollErr || "Could not auto-accept video quest");
-                            }}
-                        }}
-
-                        emitStudio({{
-                            kind: "PROGRESS",
-                            questId,
-                            secondsDone,
-                            remainingCount,
-                            enrolled: true,
-                            completed: false,
-                            detail: `Auto-accepted ${{questName}}. Completing video...`,
-                            log: `Auto-accepted video quest: ${{questName}}`
-                        }});
-                    }}
-
-                    const speed = 7;
-                    const maxFuture = 10;
-                    const enrolledAt = enrolledAtMs || Date.now();
-                    let completed = false;
-
-                    while (!window.__studioCancelled && secondsDone < secondsNeeded) {{
-                        const maxAllowed = Math.floor((Date.now() - enrolledAt) / 1000) + maxFuture;
-                        const diff = maxAllowed - secondsDone;
-                        const timestamp = Math.min(secondsNeeded, secondsDone + speed);
-
-                        if (diff >= speed || timestamp >= secondsNeeded) {{
-                            try {{
-                                const res = await api.post({{
-                                    url: `/quests/${{questId}}/video-progress`,
-                                    body: {{ timestamp: Math.min(secondsNeeded, timestamp + Math.random() * 0.5) }}
-                                }});
-                                if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) break;
-                                completed = res.body?.completed_at != null;
-                                secondsDone = timestamp;
-                                emitStudio({{
-                                    kind: "PROGRESS",
-                                    questId,
-                                    secondsDone,
-                                    remainingCount,
-                                    completed: completed || secondsDone >= secondsNeeded,
-                                    detail: `Watching video • Server verified: ${{secondsDone}}s / ${{secondsNeeded}}s`
-                                }});
-                            }} catch (_) {{
-                                await new Promise(r => setTimeout(r, 3000));
-                            }}
-                        }}
-                        if (secondsDone >= secondsNeeded) break;
-                        await new Promise(r => setTimeout(r, 1000));
-                    }}
-
-                    if (!window.__studioCancelled) {{
-                        if (!completed) {{
-                            try {{
-                                await api.post({{
-                                    url: `/quests/${{questId}}/video-progress`,
-                                    body: {{ timestamp: secondsNeeded }}
-                                }});
-                            }} catch (_) {{}}
-                        }}
-                        emitStudio({{
-                            kind: "PROGRESS",
-                            questId,
-                            secondsDone: secondsNeeded,
-                            remainingCount,
-                            completed: true,
-                            detail: `Completed video quest: ${{questName}}!`,
-                            log: `Completed video quest: ${{questName}}`
-                        }});
-                        await claimReward(quest, questName);
-                    }}
-
-                }} else if (taskType === "PLAY_ACTIVITY") {{
-                    const channelId = ChannelStore?.getSortedPrivateChannels?.()[0]?.id ??
-                        Object.values(GuildChannelStore?.getAllGuilds?.() || {{}}).find(x => x != null && x.VOCAL?.length > 0)?.VOCAL?.[0]?.channel?.id;
-                    const streamKey = `call:${{channelId}}:1`;
-
-                    while (!window.__studioCancelled && secondsDone < secondsNeeded) {{
-                        try {{
-                            const res = await api.post({{
-                                url: `/quests/${{questId}}/heartbeat`,
-                                body: {{ stream_key: streamKey, terminal: false }}
-                            }});
-                            if (window.__studioCancelled || window.__studioRunToken !== RUN_TOKEN) break;
-                            secondsDone = Number(res.body?.progress?.PLAY_ACTIVITY?.value ?? secondsDone);
-                            const isDone = secondsDone >= secondsNeeded;
-                            emitStudio({{
-                                kind: "PROGRESS",
-                                questId,
-                                secondsDone: isDone ? secondsNeeded : secondsDone,
-                                remainingCount,
-                                completed: isDone,
-                                detail: `Activity quest • Server verified: ${{secondsDone}}s / ${{secondsNeeded}}s`
-                            }});
-                            if (isDone) {{
-                                await api.post({{
-                                    url: `/quests/${{questId}}/heartbeat`,
-                                    body: {{ stream_key: streamKey, terminal: true }}
-                                }});
-                                break;
-                            }}
-                        }} catch (_) {{}}
-                        await new Promise(r => setTimeout(r, 20000));
-                    }}
-
-                    if (!window.__studioCancelled) {{
-                        emitStudio({{
-                            kind: "PROGRESS",
-                            questId,
-                            secondsDone: secondsNeeded,
-                            remainingCount,
-                            completed: true,
-                            detail: `Completed activity quest: ${{questName}}!`,
-                            log: `Completed activity quest: ${{questName}}`
-                        }});
-                        await claimReward(quest, questName);
-                    }}
-                }}
-            }} catch (questErr) {{
-                emitStudio({{
-                    kind: "LOG_ONLY",
-                    log: `Quest ${{questName}} error: ${{questErr?.message || questErr}}`
-                }});
-            }}
-
-            if (!window.__studioCancelled && idx + 1 < queue.length) {{
-                await new Promise(r => setTimeout(r, 1500));
-            }}
-        }}
-
-        if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }}
-        if (!window.__studioCancelled) {{
-            emitStudio({{
-                kind: "STATE",
-                running: false,
-                stateLabel: "Completed",
-                remainingCount: 0,
-                detail: "All accepted quests finished!",
-                log: "All accepted quests finished!"
-            }});
-        }}
-    }} catch (fatal) {{
-        if (window.__studioRunToken === RUN_TOKEN) {{ window.__studioRunnerActive = false; }}
-        emitStudio({{
-            kind: "STATE",
-            running: false,
-            stateLabel: "Error",
-            remainingCount: 0,
-            detail: "Error running quests. Click Sync and try again.",
-            log: fatal?.message || String(fatal)
-        }});
-    }}
-}})();
-"#
-    )
-}
-
-struct DiscordInstall {
-    exe_name: &'static str,
-    settings_path: PathBuf,
-    base_dir: PathBuf,
-    direct_exe: Option<PathBuf>,
-}
-
-fn find_latest_exe(base_dir: &Path, exe_name: &str) -> Option<PathBuf> {
-    if !base_dir.exists() {
-        return None;
-    }
-    let mut app_dirs: Vec<PathBuf> = fs::read_dir(base_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.starts_with("app-"))
-                    .unwrap_or(false)
-        })
-        .collect();
-    app_dirs.sort_by(|a, b| b.cmp(a));
-    for dir in app_dirs {
-        let candidate = dir.join(exe_name);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    let direct = base_dir.join(exe_name);
-    if direct.exists() {
-        Some(direct)
-    } else {
-        None
-    }
-}
-
-fn detect_discord() -> DiscordInstall {
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    let localappdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
-
-    let variants = [
-        ("Discord.exe", "discord", "Discord", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Discord"),
-        ("DiscordPTB.exe", "discordptb", "DiscordPTB", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DiscordPTB"),
-        ("DiscordCanary.exe", "discordcanary", "DiscordCanary", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DiscordCanary"),
-    ];
-
-    for (exe_name, cfg_folder, dir_name, reg_path) in variants {
-        let mut base = PathBuf::from(&localappdata).join(dir_name);
-        if !base.exists() {
-            if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(reg_path) {
-                if let Ok(loc) = hkcu.get_value::<String, _>("InstallLocation") {
-                    base = PathBuf::from(loc);
-                }
-            }
-        }
-        let direct_exe = find_latest_exe(&base, exe_name);
-        if direct_exe.is_some() || base.exists() {
-            return DiscordInstall {
-                exe_name,
-                settings_path: PathBuf::from(&appdata).join(cfg_folder).join("settings.json"),
-                base_dir: base,
-                direct_exe,
-            };
-        }
-    }
-
-    DiscordInstall {
-        exe_name: "Discord.exe",
-        settings_path: PathBuf::from(&appdata).join("discord").join("settings.json"),
-        base_dir: PathBuf::from(&localappdata).join("Discord"),
-        direct_exe: None,
-    }
-}
-
-fn ensure_devtools_setting(settings_path: &Path) -> bool {
-    if let Some(parent) = settings_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut json_obj: Value = fs::read_to_string(settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-
-    let key = "DANGEROUS_ENABLE_DEVTOOLS_ONLY_ENABLE_IF_YOU_KNOW_WHAT_YOURE_DOING";
-    if json_obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
-        return false;
-    }
-
-    if let Some(map) = json_obj.as_object_mut() {
-        map.insert(key.to_string(), Value::Bool(true));
-        if let Ok(serialized) = serde_json::to_string_pretty(&json_obj) {
-            let _ = fs::write(settings_path, serialized);
-        }
-    }
-    true
-}
-
-fn pick_free_port() -> u16 {
-    for port in CANDIDATE_PORTS {
-        if TcpStream::connect(("127.0.0.1", port)).is_err() {
-            return port;
-        }
-    }
-    9222
-}
-
-async fn find_ready_discord_ws(preferred_port: u16) -> Option<(u16, String)> {
-    let client = reqwest::Client::builder()
-        .no_proxy().timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-
-    let mut ports = vec![preferred_port];
-    for p in CANDIDATE_PORTS {
-        if p != preferred_port {
-            ports.push(p);
-        }
-    }
-
-    for port in ports {
-        let url = format!("http://127.0.0.1:{}/json", port);
-        if let Ok(resp) = client.get(&url).send().await {
-            if let Ok(targets) = resp.json::<Vec<Value>>().await {
-                for t in targets {
-                    let page_type = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let page_url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let ws = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str());
-                    if page_type == "page" && page_url.contains("discord.com") {
-                        if let Some(ws_url) = ws {
-                            return Some((port, ws_url.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn cleanup_dummy(state: &State<'_, AppState>) {
-    if let Ok(mut guard) = state.dummy_proc.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-    if let Ok(mut dir_guard) = state.dummy_dir.lock() {
-        if let Some(dir) = dir_guard.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
-
-fn pick_win32_exe_from_app_obj(app_obj: &Value) -> Option<String> {
-    let exes = app_obj.get("executables")?.as_array()?;
-    let non_launcher = exes.iter().find(|e| {
-        e.get("os").and_then(|o| o.as_str()) == Some("win32")
-            && !e.get("is_launcher").and_then(|l| l.as_bool()).unwrap_or(false)
-            && e.get("name").and_then(|n| n.as_str()).is_some()
-    });
-    let any_win = exes.iter().find(|e| {
-        e.get("os").and_then(|o| o.as_str()) == Some("win32")
-            && e.get("name").and_then(|n| n.as_str()).is_some()
-    });
-    non_launcher
-        .or(any_win)
-        .and_then(|c| c.get("name").and_then(|n| n.as_str()))
-        .map(|s| s.trim_start_matches('>').trim().to_string())
-}
-
-async fn fetch_exe_online(app_id: &str, fallback_name: &str) -> String {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BELUGA/6.0")
-        .timeout(Duration::from_secs(4))
-        .build()
-        .unwrap_or_default();
-
-    let pub_url = format!(
-        "https://discord.com/api/v9/applications/public?application_ids={}",
-        app_id
+fn emit_log(app: &AppHandle, msg: impl Into<String>) {
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "LOG_ONLY".into(),
+            log: Some(msg.into()),
+            ..Default::default()
+        },
     );
-    if let Ok(resp) = client.get(&pub_url).send().await {
-        if let Ok(apps) = resp.json::<Vec<Value>>().await {
-            if let Some(first) = apps.first() {
-                if let Some(exe) = pick_win32_exe_from_app_obj(first) {
-                    return exe;
-                }
-            }
-        }
-    }
-
-    if let Ok(resp) = client
-        .get("https://discord.com/api/v9/applications/detectable")
-        .send()
-        .await
-    {
-        if let Ok(all_games) = resp.json::<Vec<Value>>().await {
-            for game in all_games {
-                if game.get("id").and_then(|v| v.as_str()) == Some(app_id) {
-                    if let Some(exe) = pick_win32_exe_from_app_obj(&game) {
-                        return exe;
-                    }
-                }
-            }
-        }
-    }
-
-    let safe: String = fallback_name
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '_' || *c == '-')
-        .collect();
-    let trimmed = safe.trim();
-    if trimmed.is_empty() {
-        "Game.exe".to_string()
-    } else {
-        format!("{}.exe", trimmed)
-    }
 }
 
-fn spawn_silent_native_game(app_id: &str, rel_exe: &str) -> Result<(Child, PathBuf, String, u32), String> {
-    let mut clean_rel = rel_exe.replace('/', "\\").trim_start_matches('\\').to_string();
-    if !clean_rel.to_lowercase().ends_with(".exe") {
-        clean_rel.push_str(".exe");
-    }
-
-    let base_temp = std::env::temp_dir()
-        .join("BELUGANative").join(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()))
-        .join(app_id);
-    let target_exe = base_temp.join(&clean_rel);
-
-    if let Some(parent) = target_exe.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    fs::write(&target_exe, GAME_STUB_BYTES).map_err(|e| e.to_string())?;
-
-    let cwd = target_exe.parent().unwrap_or(&base_temp);
-    let child = Command::new(&target_exe)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let pid = child.id();
-    let display_name = target_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("Game.exe")
-        .to_string();
-    Ok((child, base_temp, display_name, pid))
-}
-
-async fn eval_and_get_str(ws_url: &str, expr: &str, await_promise: bool) -> Result<String, String> {
-    let (mut ws, _) = connect_async(ws_url)
-        .await
-        .map_err(|e| format!("WebSocket error: {}", e))?;
-
-    let cmd = json!({
-        "id": 101,
-        "method": "Runtime.evaluate",
-        "params": {
-            "expression": expr,
-            "userGesture": true,
-            "awaitPromise": await_promise,
-            "returnByValue": true
-        }
-    });
-    ws.send(Message::Text(cmd.to_string()))
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut result = String::new();
-    if let Ok(Some(Ok(Message::Text(raw)))) = tokio::time::timeout(Duration::from_secs(12), ws.next()).await {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(val_str) = parsed.pointer("/result/result/value").and_then(|v| v.as_str()) {
-                result = val_str.to_string();
-            }
-        }
-    }
-    let _ = ws.close(None).await;
-    Ok(result)
-}
-
-fn patch_discord_shortcuts(port: u16) {
-    let ps = format!(
-        r#"$paths = @("$env:USERPROFILE\Desktop\Discord.lnk", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Discord Inc\Discord.lnk"); $ws = New-Object -ComObject WScript.Shell; foreach ($p in $paths) {{ if (Test-Path $p) {{ $s = $ws.CreateShortcut($p); if ($s.Arguments -notmatch 'remote-debugging-port') {{ $s.Arguments = ($s.Arguments + ' --remote-debugging-port={} --remote-allow-origins=*').Trim(); $s.Save() }} }} }}"#,
-        port
-    );
-    let _ = Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+fn open_deep_link(url: &str) {
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", url])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
-#[tauri::command]
-async fn check_discord_connection(state: State<'_, AppState>) -> Result<ConnectionStatus, String> {
-    let preferred = *state.active_port.lock().unwrap();
-    if let Some((port, _)) = find_ready_discord_ws(preferred).await {
-        *state.active_port.lock().unwrap() = port;
-        Ok(ConnectionStatus {
-            connected: true,
-            port,
-        })
+async fn get_build_number(state: &AppState) -> u64 {
+    let guard = state.build_number.lock().await;
+    if let Some(bn) = *guard {
+        return bn;
+    }
+    drop(guard);
+    // Return modern fallback immediately so startup has 0ms network delay,
+    // and sync the latest build number in the background.
+    let fallback = 381234u64;
+    *state.build_number.lock().await = Some(fallback);
+    fallback
+}
+
+/// Resolves a valid Discord token, automatically detecting when the user switches accounts in Discord/Phoenix:
+/// 1) Uses in-memory token if LevelDB fingerprint is unchanged (`0ms`).
+/// 2) Loads DPAPI-cached `session.json` if its stored `leveldb_fp` matches (`0ms`, zero network delay).
+/// 3) Only scans LevelDB when missing, `401`, or `leveldb_fp` changed, validating candidates concurrently via `join_all`.
+async fn ensure_authenticated(state: &AppState, force_rediscover: bool) -> Result<(String, DiscordUser, u64), String> {
+    let build_number = get_build_number(state).await;
+    let current_fp = session::leveldb_fingerprint();
+    let last_fp = *state.leveldb_fp.lock().await;
+
+    if force_rediscover {
+        session::clear_cached_session();
+        *state.token.lock().await = None;
+        *state.user.lock().await = None;
+        *state.discovered_accounts.lock().await = Vec::new();
     } else {
-        Ok(ConnectionStatus {
-            connected: false,
-            port: preferred,
-        })
+        let mem_changed = current_fp > 0 && last_fp.is_some() && last_fp != Some(current_fp);
+        if !mem_changed {
+            let existing_token = state.token.lock().await.clone();
+            let existing_user = state.user.lock().await.clone();
+            if let (Some(tok), Some(usr)) = (existing_token, existing_user) {
+                return Ok((tok, usr, build_number));
+            }
+        }
+
+        if let Some(cached) = session::load_cached_session() {
+            let cache_matches_disk = current_fp == 0 || cached.leveldb_fp == Some(current_fp);
+            if cache_matches_disk {
+                if let (Some(uid), Some(uname)) = (&cached.user_id, &cached.username) {
+                    let user = DiscordUser {
+                        id: uid.clone(),
+                        username: uname.clone(),
+                        handle: cached.handle.clone().unwrap_or_else(|| uname.clone()),
+                        avatar: cached.avatar.clone().unwrap_or_default(),
+                    };
+                    *state.token.lock().await = Some(cached.token.clone());
+                    *state.user.lock().await = Some(user.clone());
+                    *state.client_channel.lock().await = cached.channel.clone();
+                    if current_fp > 0 {
+                        *state.leveldb_fp.lock().await = Some(current_fp);
+                    }
+                    return Ok((cached.token, user, build_number));
+                }
+
+                match validate_token(&state.http, &cached.token, build_number).await {
+                    Ok(user) => {
+                        let fp_opt = if current_fp > 0 { Some(current_fp) } else { None };
+                        let _ = session::save_cached_session_full(
+                            &cached.token,
+                            &cached.channel,
+                            fp_opt,
+                            Some(&user.id),
+                            Some(&user.username),
+                            Some(&user.handle),
+                            Some(&user.avatar),
+                        );
+                        *state.token.lock().await = Some(cached.token.clone());
+                        *state.user.lock().await = Some(user.clone());
+                        *state.client_channel.lock().await = cached.channel.clone();
+                        if current_fp > 0 {
+                            *state.leveldb_fp.lock().await = Some(current_fp);
+                        }
+                        return Ok((cached.token, user, build_number));
+                    }
+                    Err(ApiError::Unauthorized) => {
+                        session::clear_cached_session();
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+    }
+
+    let candidates = session::discover_tokens_from_leveldb();
+    if current_fp > 0 {
+        *state.leveldb_fp.lock().await = Some(current_fp);
+    }
+
+    if !candidates.is_empty() {
+        let checks = candidates.into_iter().map(|cand| {
+            let http = state.http.clone();
+            async move {
+                let res = validate_token(&http, &cand.token, build_number).await;
+                (cand, res)
+            }
+        });
+        let results = futures_util::future::join_all(checks).await;
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut valid_accounts = Vec::new();
+        let mut first_valid: Option<(String, DiscordUser, String)> = None;
+        let mut last_err = String::from("No valid Discord token found.");
+
+        for (cand, res) in results {
+            match res {
+                Ok(user) => {
+                    if seen_ids.insert(user.id.clone()) {
+                        let is_first = first_valid.is_none();
+                        let summary = AccountSummary {
+                            id: user.id.clone(),
+                            username: user.username.clone(),
+                            handle: user.handle.clone(),
+                            avatar: user.avatar.clone(),
+                            channel: cand.channel.clone(),
+                            active: is_first,
+                        };
+                        valid_accounts.push((summary, cand.token.clone()));
+                        if is_first {
+                            first_valid = Some((cand.token, user, cand.channel));
+                        }
+                    }
+                }
+                Err(ApiError::Unauthorized) => {
+                    last_err = "Discovered token was rejected (401 Unauthorized).".into();
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+
+        if let Some((tok, user, channel)) = first_valid {
+            let prev_tok = state.token.lock().await.clone();
+            if prev_tok.as_deref() != Some(tok.as_str()) {
+                clear_gateway_session(state).await;
+            }
+            let fp_opt = if current_fp > 0 { Some(current_fp) } else { None };
+            let _ = session::save_cached_session_full(
+                &tok,
+                &channel,
+                fp_opt,
+                Some(&user.id),
+                Some(&user.username),
+                Some(&user.handle),
+                Some(&user.avatar),
+            );
+            *state.token.lock().await = Some(tok.clone());
+            *state.user.lock().await = Some(user.clone());
+            *state.client_channel.lock().await = channel;
+            *state.discovered_accounts.lock().await = valid_accounts;
+            return Ok((tok, user, build_number));
+        }
+
+        if force_rediscover {
+            return Err(last_err);
+        }
+    }
+
+    // Fallback to in-memory or cached session (e.g. manual token when Discord Desktop isn't installed)
+    if !force_rediscover {
+        let existing_token = state.token.lock().await.clone();
+        let existing_user = state.user.lock().await.clone();
+        if let (Some(tok), Some(usr)) = (existing_token, existing_user) {
+            return Ok((tok, usr, build_number));
+        }
+        if let Some(cached) = session::load_cached_session() {
+            if let Ok(user) = validate_token(&state.http, &cached.token, build_number).await {
+                *state.token.lock().await = Some(cached.token.clone());
+                *state.user.lock().await = Some(user.clone());
+                return Ok((cached.token, user, build_number));
+            }
+        }
+    }
+
+    Err("No Discord session found in LevelDB. Log into Discord Desktop or enter a manual token in Settings.".into())
+}
+
+async fn clear_gateway_session(state: &AppState) {
+    let gw = state.gateway.lock().await.take();
+    if let Some(session) = gw {
+        session.clear_presence_and_close().await;
     }
 }
 
+/// Sleeps for `total_ms` while checking cancellation (`is_running` & `run_generation`) and pause state.
+async fn interruptible_sleep(
+    is_running: &AtomicBool,
+    is_paused: &AtomicBool,
+    run_gen: &AtomicU64,
+    my_gen: u64,
+    total_ms: u64,
+) -> bool {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        if !is_running.load(Ordering::Relaxed) || run_gen.load(Ordering::Relaxed) != my_gen {
+            return false;
+        }
+        if is_paused.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        let step = 250.min(total_ms - elapsed);
+        tokio::time::sleep(Duration::from_millis(step)).await;
+        elapsed += step;
+    }
+    is_running.load(Ordering::Relaxed) && run_gen.load(Ordering::Relaxed) == my_gen
+}
+
+async fn wait_if_paused(
+    is_running: &AtomicBool,
+    is_paused: &AtomicBool,
+    run_gen: &AtomicU64,
+    my_gen: u64,
+) -> bool {
+    while is_paused.load(Ordering::Relaxed) {
+        if !is_running.load(Ordering::Relaxed) || run_gen.load(Ordering::Relaxed) != my_gen {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    is_running.load(Ordering::Relaxed) && run_gen.load(Ordering::Relaxed) == my_gen
+}
+
 #[tauri::command]
-async fn restart_discord_with_debug(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    *state.is_running.lock().unwrap() = false;
-    cleanup_dummy(&state);
-
-    let _ = app.emit(
-        "studio-event",
-        StudioEvent {
-            kind: "CONNECTION".into(),
-            connected: Some(false),
-            label: Some("Restarting Discord...".into()),
-            log: Some("Permission granted. Restarting Discord with debug bridge...".into()),
-            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-            running: None, state_label: None, detail: None, port: None,
-        },
-    );
-
-    let install = detect_discord();
-    ensure_devtools_setting(&install.settings_path);
-
-    for exe in ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"] {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/IM", exe])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    if let Some(parent) = install.settings_path.parent() {
-        let _ = fs::remove_file(parent.join("lockfile"));
-    }
-
-    let port = pick_free_port();
-    patch_discord_shortcuts(port);
-    *state.active_port.lock().unwrap() = port;
-
-    if let Some(direct_exe) = install.direct_exe {
-        let cwd = direct_exe.parent().unwrap_or(&install.base_dir);
-        Command::new(&direct_exe)
-            .args([
-                format!("--remote-debugging-port={}", port),
-                "--remote-allow-origins=*".to_string(),
-            ])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
-            .spawn()
-            .map_err(|e| format!("Failed to launch Discord: {}", e))?;
-    } else {
-        let updater = install.base_dir.join("Update.exe");
-        Command::new(&updater)
-            .args([
-                "--processStart",
-                install.exe_name,
-                &format!("--process-start-args=--remote-debugging-port={} --remote-allow-origins=*", port),
-            ])
-            .current_dir(&install.base_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
-            .spawn()
-            .map_err(|e| format!("Failed to launch Discord updater: {}", e))?;
-    }
-
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    for _ in 0..45 {
-        if let Some((found_port, _)) = find_ready_discord_ws(port).await {
-            *state.active_port.lock().unwrap() = found_port;
+async fn check_discord_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionStatus, String> {
+    match ensure_authenticated(&state, false).await {
+        Ok((_tok, user, _bn)) => {
+            let channel = state.client_channel.lock().await.clone();
             let _ = app.emit(
                 "studio-event",
                 StudioEvent {
                     kind: "CONNECTION".into(),
                     connected: Some(true),
-                    port: Some(found_port),
-                    log: Some(format!("Connected to Discord on port {}. Syncing quests...", found_port)),
-                    quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-                    proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-                    running: None, state_label: None, detail: None, label: None,
+                    port: Some(443),
+                    label: Some(format!("{} • {}", channel, user.username)),
+                    ..Default::default()
                 },
             );
-            return Ok(());
+            Ok(ConnectionStatus {
+                connected: true,
+                port: 443,
+                channel,
+                username: user.username,
+            })
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        Err(err) => {
+            let _ = app.emit(
+                "studio-event",
+                StudioEvent {
+                    kind: "CONNECTION".into(),
+                    connected: Some(false),
+                    label: Some("Not Connected".into()),
+                    log: Some(err),
+                    ..Default::default()
+                },
+            );
+            Ok(ConnectionStatus {
+                connected: false,
+                port: 0,
+                channel: String::new(),
+                username: String::new(),
+            })
+        }
     }
-
-    Err("Discord took too long to load. Wait until Discord opens, then click Sync.".into())
 }
 
 #[tauri::command]
-async fn refresh_quests(app: AppHandle, state: State<'_, AppState>, silent: Option<bool>) -> Result<(), String> {
-    let preferred = *state.active_port.lock().unwrap();
-    let (port, ws_url) = find_ready_discord_ws(preferred)
-        .await
-        .ok_or_else(|| "Discord debug bridge not found. Click 'Restart'.".to_string())?;
-    let is_silent = silent.unwrap_or(false);
+async fn rescan_discord_accounts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionStatus, String> {
+    *state.leveldb_fp.lock().await = None;
+    *state.last_sync_at.lock().await = None;
+    match ensure_authenticated(&state, true).await {
+        Ok((_tok, user, _bn)) => {
+            let channel = state.client_channel.lock().await.clone();
+            let _ = app.emit(
+                "studio-event",
+                StudioEvent {
+                    kind: "CONNECTION".into(),
+                    connected: Some(true),
+                    port: Some(443),
+                    label: Some(format!("{} • {}", channel, user.username)),
+                    log: Some(format!("Detected active {} account: {}", channel, user.username)),
+                    ..Default::default()
+                },
+            );
+            let _ = refresh_quests(app, state, Some(false)).await;
+            Ok(ConnectionStatus {
+                connected: true,
+                port: 443,
+                channel,
+                username: user.username,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
 
-    for attempt in 0..15 {
-        if let Ok(raw) = eval_and_get_str(&ws_url, SCRIPT_READ_QUESTS, false).await {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                    let quests = parsed.get("quests").cloned().unwrap_or_else(|| json!([]));
-                    let user = parsed.get("user").cloned();
-                    let count = quests.as_array().map(|a| a.len()).unwrap_or(0);
-                    if count > 0 || attempt >= 5 {
-                        let _ = app.emit(
-                            "studio-event",
-                            StudioEvent {
-                                kind: "QUEST_LIST".into(),
-                                quests: Some(quests),
-                                user,
-                                connected: Some(true),
-                                port: Some(port),
-                                log: if is_silent { None } else { Some(format!("Synced {} quest(s) from Discord.", count)) },
-                                quest_id: None, app_id: None, app_name: None, exe_path: None,
-                                proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-                                running: None, state_label: None, detail: None, label: None,
+#[tauri::command]
+async fn get_accounts(state: State<'_, AppState>) -> Result<Vec<AccountSummary>, String> {
+    let build_number = get_build_number(&state).await;
+    let active_id = state
+        .user
+        .lock()
+        .await
+        .as_ref()
+        .map(|u| u.id.clone())
+        .unwrap_or_default();
+
+    let current_fp = session::leveldb_fingerprint();
+    let last_fp = *state.leveldb_fp.lock().await;
+    {
+        let mut cached_list = state.discovered_accounts.lock().await;
+        if !cached_list.is_empty() && (current_fp == 0 || last_fp == Some(current_fp)) {
+            for (s, _) in cached_list.iter_mut() {
+                s.active = s.id == active_id;
+            }
+            return Ok(cached_list.iter().map(|(s, _)| s.clone()).collect());
+        }
+    }
+
+    let mut candidates = session::discover_tokens_from_leveldb();
+    if let Some(mem_tok) = state.token.lock().await.clone() {
+        if !candidates.iter().any(|c| c.token == mem_tok) {
+            let ch = state.client_channel.lock().await.clone();
+            candidates.insert(
+                0,
+                session::DiscoveredToken {
+                    token: mem_tok,
+                    channel: if ch.is_empty() { "manual".into() } else { ch },
+                },
+            );
+        }
+    }
+
+    let checks = candidates.into_iter().map(|cand| {
+        let http = state.http.clone();
+        async move {
+            let res = validate_token(&http, &cand.token, build_number).await;
+            (cand, res)
+        }
+    });
+    let results = futures_util::future::join_all(checks).await;
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut accounts = Vec::new();
+    for (cand, res) in results {
+        if let Ok(user) = res {
+            if seen_ids.insert(user.id.clone()) {
+                let summary = AccountSummary {
+                    id: user.id.clone(),
+                    username: user.username,
+                    handle: user.handle,
+                    avatar: user.avatar,
+                    channel: cand.channel,
+                    active: user.id == active_id,
+                };
+                accounts.push((summary, cand.token));
+            }
+        }
+    }
+
+    *state.discovered_accounts.lock().await = accounts.clone();
+    Ok(accounts.into_iter().map(|(s, _)| s).collect())
+}
+
+#[tauri::command]
+async fn switch_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    user_id: String,
+) -> Result<ConnectionStatus, String> {
+    let found = {
+        let list = state.discovered_accounts.lock().await;
+        list.iter()
+            .find(|(s, _)| s.id == user_id)
+            .map(|(s, tok)| (s.clone(), tok.clone()))
+    };
+
+    let (summary, token) = found.ok_or_else(|| "Account not found. Click Re-Scan first.".to_string())?;
+
+    clear_gateway_session(&state).await;
+    let fp = session::leveldb_fingerprint();
+    let _ = session::save_cached_session_full(
+        &token,
+        &summary.channel,
+        if fp > 0 { Some(fp) } else { None },
+        Some(&summary.id),
+        Some(&summary.username),
+        Some(&summary.handle),
+        Some(&summary.avatar),
+    );
+    *state.token.lock().await = Some(token);
+    *state.user.lock().await = Some(DiscordUser {
+        id: summary.id.clone(),
+        username: summary.username.clone(),
+        handle: summary.handle.clone(),
+        avatar: summary.avatar.clone(),
+    });
+    *state.client_channel.lock().await = summary.channel.clone();
+    *state.last_sync_at.lock().await = None;
+    *state.leveldb_fp.lock().await = if fp > 0 { Some(fp) } else { None };
+
+    {
+        let mut list = state.discovered_accounts.lock().await;
+        for (s, _) in list.iter_mut() {
+            s.active = s.id == summary.id;
+        }
+    }
+
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "CONNECTION".into(),
+            connected: Some(true),
+            port: Some(443),
+            label: Some(format!("{} • {}", summary.channel, summary.username)),
+            log: Some(format!("Switched account to @{} ({})", summary.handle, summary.channel)),
+            ..Default::default()
+        },
+    );
+
+    let _ = refresh_quests(app, state, Some(false)).await;
+
+    Ok(ConnectionStatus {
+        connected: true,
+        port: 443,
+        channel: summary.channel,
+        username: summary.username,
+    })
+}
+
+#[tauri::command]
+async fn save_manual_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<ConnectionStatus, String> {
+    let trimmed = token.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Token cannot be empty.".into());
+    }
+    let build_number = get_build_number(&state).await;
+    let user = validate_token(&state.http, &trimmed, build_number)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let fp = session::leveldb_fingerprint();
+    session::save_cached_session_full(
+        &trimmed,
+        "manual",
+        if fp > 0 { Some(fp) } else { None },
+        Some(&user.id),
+        Some(&user.username),
+        Some(&user.handle),
+        Some(&user.avatar),
+    )?;
+    *state.token.lock().await = Some(trimmed);
+    *state.user.lock().await = Some(user.clone());
+    *state.client_channel.lock().await = "manual".into();
+    *state.last_sync_at.lock().await = None;
+
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "CONNECTION".into(),
+            connected: Some(true),
+            port: Some(443),
+            label: Some(format!("manual • {}", user.username)),
+            log: Some(format!("Manual token validated and saved for {}.", user.username)),
+            ..Default::default()
+        },
+    );
+
+    Ok(ConnectionStatus {
+        connected: true,
+        port: 443,
+        channel: "manual".into(),
+        username: user.username,
+    })
+}
+
+#[tauri::command]
+async fn clear_saved_session(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    session::clear_cached_session();
+    *state.token.lock().await = None;
+    *state.user.lock().await = None;
+    clear_gateway_session(&state).await;
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "CONNECTION".into(),
+            connected: Some(false),
+            label: Some("Session cleared".into()),
+            log: Some("Cleared saved Discord session.".into()),
+            ..Default::default()
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn refresh_quests(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    silent: Option<bool>,
+) -> Result<(), String> {
+    let is_silent = silent.unwrap_or(false);
+    let prev_user_id = state.user.lock().await.as_ref().map(|u| u.id.clone());
+    let (mut token, mut user, bn) = ensure_authenticated(&state, false).await?;
+    let account_switched = prev_user_id.as_deref() != Some(user.id.as_str());
+
+    if account_switched && prev_user_id.is_some() {
+        let channel = state.client_channel.lock().await.clone();
+        let _ = app.emit(
+            "studio-event",
+            StudioEvent {
+                kind: "CONNECTION".into(),
+                connected: Some(true),
+                port: Some(443),
+                label: Some(format!("{} • {}", channel, user.username)),
+                log: Some(format!("Account switched! Now using {} ({}).", user.username, channel)),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Throttle background silent polls to once every 12 seconds unless account just switched
+    if is_silent && !account_switched {
+        if let Some(last) = *state.last_sync_at.lock().await {
+            if last.elapsed() < Duration::from_secs(12) {
+                return Ok(());
+            }
+        }
+    }
+
+    let _sync_guard = state.sync_lock.lock().await;
+
+    // If startup prefetch just fetched quests < 4s ago, emit cached quests immediately (0ms!)
+    if !account_switched {
+        if let Some(last) = *state.last_sync_at.lock().await {
+            if last.elapsed() < Duration::from_secs(4) {
+                let cached = state.cached_quests.lock().await.clone();
+                if !cached.is_empty() {
+                    let count = cached.len();
+                    let quests_val = serde_json::to_value(&cached).unwrap_or_else(|_| json!([]));
+                    let user_val = serde_json::to_value(&user).ok();
+                    let _ = app.emit(
+                        "studio-event",
+                        StudioEvent {
+                            kind: "QUEST_LIST".into(),
+                            quests: Some(quests_val),
+                            user: user_val,
+                            connected: Some(true),
+                            port: Some(443),
+                            log: if is_silent {
+                                None
+                            } else {
+                                Some(format!("Synced {} quest(s) via Discord API.", count))
                             },
-                        );
-                        return Ok(());
-                    }
+                            ..Default::default()
+                        },
+                    );
+                    return Ok(());
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    Err("Discord is still loading quests. Please click '↻ Sync' again in a few seconds.".into())
+    let quests = match fetch_quests(&state.http, &token, bn).await {
+        Ok(q) => q,
+        Err(ApiError::Unauthorized) => {
+            let (new_tok, new_usr, new_bn) = ensure_authenticated(&state, true).await?;
+            token = new_tok;
+            user = new_usr;
+            fetch_quests(&state.http, &token, new_bn)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    *state.last_sync_at.lock().await = Some(std::time::Instant::now());
+    *state.cached_quests.lock().await = quests.clone();
+    let count = quests.len();
+    let quests_val = serde_json::to_value(&quests).unwrap_or_else(|_| json!([]));
+    let user_val = serde_json::to_value(&user).ok();
+
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "QUEST_LIST".into(),
+            quests: Some(quests_val),
+            user: user_val,
+            connected: Some(true),
+            port: Some(443),
+            log: if is_silent {
+                None
+            } else {
+                Some(format!("Synced {} quest(s) via Discord API.", count))
+            },
+            ..Default::default()
+        },
+    );
+
+    Ok(())
 }
 
 #[tauri::command]
-async fn open_quest_in_discord(state: State<'_, AppState>, quest_id: String) -> Result<(), String> {
-    let preferred = *state.active_port.lock().unwrap();
+async fn open_quest_in_discord(quest_id: String) -> Result<(), String> {
     let clean_id: String = quest_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-
-    if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
-        let expr = if clean_id.is_empty() {
-            r#"(() => {
-                try {
-                    window.location.hash = "\x23/quests";
-                } catch (_) {}
-            })()"#
-                .to_string()
-        } else {
-            format!(
-                r#"(() => {{
-                    try {{
-                        delete window.$;
-                        let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {{}}, r => r]);
-                        webpackChunkdiscord_app.pop();
-                        let Dispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
-                        if (Dispatcher) Dispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: "{}" }});
-                        window.location.hash = "\x23/quests/{}";
-                    }} catch (_) {{}}
-                }})()"#,
-                clean_id, clean_id
-            )
-        };
-        let _ = eval_and_get_str(&ws_url, &expr, false).await;
-    }
-
-    // Bring Discord window to foreground and load the quest/claim view
     let deep_link = if clean_id.is_empty() {
-        "discord://-/quests".to_string()
+        "discord://-/quest-home".to_string()
     } else {
         format!("discord://-/quests/{}", clean_id)
     };
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", &deep_link])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-
+    open_deep_link(&deep_link);
     Ok(())
 }
 
@@ -1358,126 +753,70 @@ async fn accept_quest(
     quest_id: String,
     skip_refresh: Option<bool>,
 ) -> Result<Value, String> {
-    let preferred = *state.active_port.lock().unwrap();
-    let (_, ws_url) = find_ready_discord_ws(preferred)
-        .await
-        .ok_or_else(|| "Discord is not connected.".to_string())?;
-
-    let clean_id = quest_id.replace('"', "");
+    let (token, _user, bn) = ensure_authenticated(&state, false).await?;
     let skip_fallback = skip_refresh.unwrap_or(false);
-    let expr = format!(
-        r#"(async () => {{
-            try {{
-                delete window.$;
-                let wpRequire = webpackChunkdiscord_app.push([[Symbol()], {{}}, r => r]);
-                webpackChunkdiscord_app.pop();
 
-                let QuestsStore = Object.values(wpRequire.c).find(x => x?.exports?.A?.__proto__?.getQuest)?.exports?.A;
-                let FluxDispatcher = Object.values(wpRequire.c).find(x => x?.exports?.h?.__proto__?.flushWaitQueue)?.exports?.h;
-                let api = Object.values(wpRequire.c).find(x => x?.exports?.Bo?.get)?.exports?.Bo;
+    let sealed = {
+        let quests = state.cached_quests.lock().await;
+        quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .and_then(|q| q.traffic_metadata_sealed.clone())
+    };
 
-                if (!QuestsStore || !api) {{
-                    return JSON.stringify({{ ok: false, message: "Discord modules not ready yet." }});
-                }}
+    let mut hit_rate_limit = false;
+    let mut last_err = String::new();
+    let mut ok = false;
 
-                const qId = "{0}";
-                const skipFallback = {1};
-                const existing = QuestsStore.getQuest(qId);
-                if (existing?.userStatus?.enrolledAt) {{
-                    return JSON.stringify({{ ok: true, message: "Quest is already accepted." }});
-                }}
+    for _attempt in 0..3 {
+        match enroll_quest(&state.http, &token, bn, &quest_id, sealed.as_deref()).await {
+            Ok(_) => {
+                ok = true;
+                break;
+            }
+            Err(ApiError::RateLimited { retry_after }) => {
+                hit_rate_limit = true;
+                let wait_ms = ((retry_after * 1000.0).ceil() as u64).clamp(1500, 15000);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            Err(ApiError::Unauthorized) => {
+                if let Ok((new_tok, _, new_bn)) = ensure_authenticated(&state, true).await {
+                    if enroll_quest(&state.http, &new_tok, new_bn, &quest_id, sealed.as_deref())
+                        .await
+                        .is_ok()
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+                last_err = "Unauthorized".into();
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                break;
+            }
+        }
+    }
 
-                const bodies = [
-                    {{ location: 11, is_targeted: false }},
-                    {{ location: 11 }},
-                    {{ location: 1 }},
-                    {{}}
-                ];
-                let lastErr = "";
-                let hitRateLimit = false;
-
-                for (const body of bodies) {{
-                    for (let attempt = 0; attempt < 2; attempt++) {{
-                        try {{
-                            const res = await api.post({{
-                                url: `/quests/${{qId}}/enroll`,
-                                body
-                            }});
-                            const userStatus = res?.body?.user_status ?? res?.body;
-                            if (userStatus && FluxDispatcher) {{
-                                FluxDispatcher.dispatch({{
-                                    type: "QUESTS_USER_STATUS_UPDATE",
-                                    user_status: userStatus
-                                }});
-                            }}
-                            await new Promise(r => setTimeout(r, 250));
-                            const updated = QuestsStore.getQuest(qId);
-                            if (userStatus?.enrolled_at || updated?.userStatus?.enrolledAt) {{
-                                return JSON.stringify({{ ok: true, message: "Quest accepted!" }});
-                            }}
-                            break;
-                        }} catch (err) {{
-                            const status = err?.status || err?.body?.code;
-                            const retryAfter = Number(err?.body?.retry_after || 0);
-                            if (status === 429 || retryAfter > 0) {{
-                                hitRateLimit = true;
-                                const waitMs = Math.min(12000, Math.max(1500, Math.ceil((retryAfter || 2) * 1000) + 400));
-                                await new Promise(r => setTimeout(r, waitMs));
-                                continue;
-                            }}
-                            lastErr = err?.body?.message || err?.message || String(err);
-                            break;
-                        }}
-                    }}
-                    if (hitRateLimit) break;
-                }}
-
-                if (!skipFallback) {{
-                    try {{
-                        if (FluxDispatcher) FluxDispatcher.dispatch({{ type: "QUESTS_SELECT_QUEST", questId: qId }});
-                        window.location.hash = "\x23/quests/" + qId;
-                    }} catch (_) {{}}
-                }}
-
-                return JSON.stringify({{
-                    ok: false,
-                    rateLimited: hitRateLimit,
-                    fallbackOpened: !skipFallback,
-                    message: hitRateLimit
-                        ? "Rate limited by Discord — paused briefly."
-                        : (lastErr ? `Needs confirmation in Discord (${{lastErr}})` : "Needs confirmation in Discord.")
-                }});
-            }} catch (e) {{
-                return JSON.stringify({{ ok: false, message: e?.message || String(e) }});
-            }}
-        }})()"#,
-        clean_id,
-        if skip_fallback { "true" } else { "false" }
-    );
-
-    let raw = eval_and_get_str(&ws_url, &expr, true).await?;
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "ok": false, "message": raw }));
-    let msg = parsed
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Accept check finished.")
-        .to_string();
+    let msg = if ok {
+        "Quest accepted!".to_string()
+    } else if hit_rate_limit {
+        "Rate limited by Discord — paused briefly.".to_string()
+    } else {
+        format!("Needs confirmation in Discord ({})", last_err)
+    };
 
     if !skip_fallback {
-        let _ = app.emit(
-            "studio-event",
-            StudioEvent {
-                kind: "LOG_ONLY".into(),
-                log: Some(msg),
-                quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-                proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-                running: None, state_label: None, detail: None, connected: None, port: None, label: None,
-            },
-        );
+        emit_log(&app, &msg);
         let _ = refresh_quests(app, state, Some(true)).await;
     }
 
-    Ok(parsed)
+    Ok(json!({
+        "ok": ok,
+        "rateLimited": hit_rate_limit,
+        "message": msg
+    }))
 }
 
 #[tauri::command]
@@ -1486,57 +825,114 @@ async fn claim_rewards(
     state: State<'_, AppState>,
     target_quest_id: Option<String>,
 ) -> Result<(), String> {
-    let preferred = *state.active_port.lock().unwrap();
-    let (_, ws_url) = find_ready_discord_ws(preferred)
+    let (token, _user, bn) = ensure_authenticated(&state, false).await?;
+    let quests = fetch_quests(&state.http, &token, bn)
         .await
-        .ok_or_else(|| "Discord is not connected.".to_string())?;
+        .map_err(|e| e.to_string())?;
 
-    let arg = match &target_quest_id {
-        Some(id) => format!("\"{}\"", id.replace('"', "")),
-        None => "null".to_string(),
-    };
-    let expr = format!("{}\n({})({})", SCRIPT_CLAIM_HELPER, SCRIPT_CLAIM_QUESTS, arg);
-    let raw = eval_and_get_str(&ws_url, &expr, true).await?;
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-    let msg = parsed
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Claim check finished.")
-        .to_string();
+    let targets: Vec<ParsedQuest> = quests
+        .into_iter()
+        .filter(|q| {
+            if let Some(ref tid) = target_quest_id {
+                if &q.id != tid {
+                    return false;
+                }
+            }
+            q.completed && !q.claimed
+        })
+        .collect();
 
+    if targets.is_empty() {
+        emit_log(&app, "No unclaimed completed quests found.");
+        return Ok(());
+    }
+
+    let mut claimed_count = 0usize;
+    let mut needs_captcha = false;
+
+    for q in targets {
+        match claim_quest_reward(&state.http, &token, bn, &q.id, q.reward_platform).await {
+            Ok(_) => {
+                claimed_count += 1;
+                emit_log(&app, format!("Claimed reward for {}!", q.quest_name));
+            }
+            Err(ApiError::CaptchaRequired(_)) => {
+                needs_captcha = true;
+                emit_log(
+                    &app,
+                    format!(
+                        "{} requires Captcha confirmation — opening Discord Quest Home...",
+                        q.quest_name
+                    ),
+                );
+            }
+            Err(ApiError::RateLimited { retry_after }) => {
+                let wait_ms = ((retry_after * 1000.0).ceil() as u64).clamp(1500, 15000);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                if claim_quest_reward(&state.http, &token, bn, &q.id, q.reward_platform)
+                    .await
+                    .is_ok()
+                {
+                    claimed_count += 1;
+                }
+            }
+            Err(e) => {
+                needs_captcha = true;
+                emit_log(&app, format!("Claim fallback for {}: {}", q.quest_name, e));
+            }
+        }
+    }
+
+    if needs_captcha {
+        open_deep_link("discord://-/quest-home");
+    } else if claimed_count > 0 {
+        emit_log(&app, format!("Verified & claimed {} reward(s)!", claimed_count));
+    }
+
+    refresh_quests(app, state, Some(true)).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pause_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.is_paused.store(true, Ordering::Relaxed);
     let _ = app.emit(
         "studio-event",
         StudioEvent {
-            kind: "LOG_ONLY".into(),
-            log: Some(msg),
-            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-            running: None, state_label: None, detail: None, connected: None, port: None, label: None,
+            kind: "STATE".into(),
+            running: Some(true),
+            state_label: Some("Paused".into()),
+            detail: Some("Paused by user.".into()),
+            log: Some("Quest runner paused.".into()),
+            ..Default::default()
         },
     );
+    Ok(())
+}
 
-    refresh_quests(app, state, Some(false)).await?;
+#[tauri::command]
+async fn resume_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.is_paused.store(false, Ordering::Relaxed);
+    let _ = app.emit(
+        "studio-event",
+        StudioEvent {
+            kind: "STATE".into(),
+            running: Some(true),
+            state_label: Some("RUNNING".into()),
+            detail: Some("Resumed by user.".into()),
+            log: Some("Quest runner resumed.".into()),
+            ..Default::default()
+        },
+    );
     Ok(())
 }
 
 #[tauri::command]
 async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let mut gen = state.run_generation.lock().unwrap();
-        *gen = gen.wrapping_add(1);
-    }
-    *state.is_running.lock().unwrap() = false;
-    cleanup_dummy(&state);
-
-    let preferred = *state.active_port.lock().unwrap();
-    if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
-        let _ = eval_and_get_str(
-            &ws_url,
-            "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioRunnerActive = false; window.__studioCancelled = true; window.__studioEventQueue = [];",
-            false,
-        )
-        .await;
-    }
+    state.run_generation.fetch_add(1, Ordering::Relaxed);
+    state.is_running.store(false, Ordering::Relaxed);
+    state.is_paused.store(false, Ordering::Relaxed);
+    clear_gateway_session(&state).await;
 
     let _ = app.emit(
         "studio-event",
@@ -1546,10 +942,8 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
             state_label: Some("Stopped".into()),
             remaining_count: Some(0),
             detail: Some("Stopped by user.".into()),
-            log: Some("Stopped all active quests & processes.".into()),
-            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            proc_status: None, seconds_done: None, completed: None, enrolled: None, claimed: None,
-            connected: None, port: None, label: None,
+            log: Some("Stopped all active quests and cleared Gateway presence.".into()),
+            ..Default::default()
         },
     );
     let _ = app.emit(
@@ -1557,9 +951,7 @@ async fn stop_quests(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
         StudioEvent {
             kind: "ENGINE_INFO".into(),
             proc_status: Some("Stopped".into()),
-            quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-            seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-            running: None, state_label: None, detail: None, connected: None, port: None, label: None, log: None,
+            ..Default::default()
         },
     );
     Ok(())
@@ -1572,615 +964,508 @@ async fn run_quests(
     target_quest_id: Option<String>,
     auto_claim: bool,
 ) -> Result<(), String> {
-    if *state.is_running.lock().unwrap() {
+    if state.is_running.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let my_gen = {
-        let mut gen = state.run_generation.lock().unwrap();
-        *gen = gen.wrapping_add(1);
-        *gen
-    };
-    *state.is_running.lock().unwrap() = true;
 
-    let preferred = *state.active_port.lock().unwrap();
-    let (_, ws_url) = match find_ready_discord_ws(preferred).await {
-        Some(found) => found,
-        None => {
-            *state.is_running.lock().unwrap() = false;
-            return Err("Discord is not connected. Click 'Restart' first.".into());
-        }
-    };
+    let (token, user, bn) = ensure_authenticated(&state, false).await?;
+    let all_quests = fetch_quests(&state.http, &token, bn)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let _ = eval_and_get_str(
-        &ws_url,
-        "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioCancelled = true; window.__studioEventQueue = [];",
-        false,
-    )
-    .await;
+    let queue: Vec<ParsedQuest> = all_quests
+        .into_iter()
+        .filter(|q| {
+            if let Some(ref tid) = target_quest_id {
+                return &q.id == tid && !q.completed && !q.expired;
+            }
+            if q.completed || q.expired || q.is_interactive {
+                return false;
+            }
+            let is_video = q.task_type == "WATCH_VIDEO" || q.task_type == "WATCH_VIDEO_ON_MOBILE";
+            q.enrolled || is_video
+        })
+        .collect();
 
-    let runner_js = build_runner_js(target_quest_id.as_deref(), auto_claim);
+    if queue.is_empty() {
+        let _ = app.emit(
+            "studio-event",
+            StudioEvent {
+                kind: "STATE".into(),
+                running: Some(false),
+                state_label: Some("Idle".into()),
+                remaining_count: Some(0),
+                detail: Some("No eligible quests in queue.".into()),
+                log: Some("No eligible quests found to run.".into()),
+                ..Default::default()
+            },
+        );
+        return Ok(());
+    }
+
+    let my_gen = state.run_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    state.is_running.store(true, Ordering::Relaxed);
+    state.is_paused.store(false, Ordering::Relaxed);
+
+    let is_running = Arc::clone(&state.is_running);
+    let is_paused = Arc::clone(&state.is_paused);
+    let run_gen = Arc::clone(&state.run_generation);
+    let http = state.http.clone();
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        let state_handle = app_clone.state::<AppState>();
-        let conn = connect_async(&ws_url).await;
-        let (mut ws, _) = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                *state_handle.is_running.lock().unwrap() = false;
-                let _ = app_clone.emit(
-                    "studio-event",
-                    StudioEvent {
-                        kind: "STATE".into(),
-                        running: Some(false),
-                        state_label: Some("Error".into()),
-                        detail: Some("WebSocket connection failed".into()),
-                        log: Some(e.to_string()),
-                        quests: None, user: None, quest_id: None, app_id: None, app_name: None, exe_path: None,
-                        proc_status: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-                        connected: None, port: None, label: None,
-                    },
+        let total = queue.len();
+        let _ = app_clone.emit(
+            "studio-event",
+            StudioEvent {
+                kind: "STATE".into(),
+                running: Some(true),
+                state_label: Some("RUNNING".into()),
+                remaining_count: Some(total as u32),
+                detail: Some(format!("Queued {} quest(s)...", total)),
+                ..Default::default()
+            },
+        );
+
+        let mut completed_all = true;
+
+        for (idx, mut q) in queue.into_iter().enumerate() {
+            if !is_running.load(Ordering::Relaxed) || run_gen.load(Ordering::Relaxed) != my_gen {
+                completed_all = false;
+                break;
+            }
+
+            let remaining = (total - idx) as u32;
+
+            if q.is_interactive {
+                emit_log(
+                    &app_clone,
+                    format!("{} is an interactive quest — opening Discord...", q.quest_name),
                 );
-                return;
-            }
-        };
-
-        // Start the runner script (uses window.__studioEventQueue instead of console.log so CDP never replays old events!)
-        let eval_cmd = json!({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": runner_js,
-                "userGesture": true,
-                "awaitPromise": false
-            }
-        });
-        let _ = ws.send(Message::Text(eval_cmd.to_string())).await;
-
-        let mut msg_id: u64 = 10;
-        while *state_handle.is_running.lock().unwrap() && *state_handle.run_generation.lock().unwrap() == my_gen {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if !*state_handle.is_running.lock().unwrap() || *state_handle.run_generation.lock().unwrap() != my_gen {
-                break;
-            }
-
-            msg_id += 1;
-            let poll_cmd = json!({
-                "id": msg_id,
-                "method": "Runtime.evaluate",
-                "params": {
-                    "expression": "JSON.stringify((window.__studioEventQueue || []).splice(0))",
-                    "returnByValue": true
-                }
-            });
-            if ws.send(Message::Text(poll_cmd.to_string())).await.is_err() {
-                break;
-            }
-
-            // Read responses until we get our poll_cmd reply
-            let mut batch_json = String::new();
-            while let Ok(Some(Ok(Message::Text(raw)))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                    if parsed.get("id").and_then(|v| v.as_u64()) == Some(msg_id) {
-                        if let Some(val_str) = parsed.pointer("/result/result/value").and_then(|v| v.as_str()) {
-                            batch_json = val_str.to_string();
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if batch_json.is_empty() || batch_json == "[]" {
+                open_deep_link(&format!("discord://-/quests/{}", q.id));
                 continue;
             }
 
-            if let Ok(events) = serde_json::from_str::<Vec<StudioEvent>>(&batch_json) {
-                for evt in events {
-                    if *state_handle.run_generation.lock().unwrap() != my_gen {
+            // Auto-enroll if not yet enrolled
+            if !q.enrolled {
+                emit_log(&app_clone, format!("Enrolling in {}...", q.quest_name));
+                match enroll_quest(
+                    &http,
+                    &token,
+                    bn,
+                    &q.id,
+                    q.traffic_metadata_sealed.as_deref(),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        q.enrolled = true;
+                    }
+                    Err(ApiError::RateLimited { retry_after }) => {
+                        let wait_ms = ((retry_after * 1000.0).ceil() as u64).clamp(1500, 15000);
+                        emit_log(
+                            &app_clone,
+                            format!("Rate limited during enroll — waiting {:.1}s...", retry_after),
+                        );
+                        if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms).await {
+                            completed_all = false;
+                            break;
+                        }
+                        if enroll_quest(
+                            &http,
+                            &token,
+                            bn,
+                            &q.id,
+                            q.traffic_metadata_sealed.as_deref(),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            q.enrolled = true;
+                        }
+                    }
+                    Err(e) => {
+                        emit_log(&app_clone, format!("Enroll failed for {}: {}", q.quest_name, e));
+                        continue;
+                    }
+                }
+            }
+
+            let is_video =
+                q.task_type == "WATCH_VIDEO" || q.task_type == "WATCH_VIDEO_ON_MOBILE";
+
+            if is_video {
+                let _ = app_clone.emit(
+                    "studio-event",
+                    StudioEvent {
+                        kind: "ENGINE_INFO".into(),
+                        proc_status: Some("REST Video Engine".into()),
+                        ..Default::default()
+                    },
+                );
+
+                let mut current = q.seconds_done;
+                let target = q.seconds_needed.max(1.0);
+
+                while current < target {
+                    if !wait_if_paused(&is_running, &is_paused, &run_gen, my_gen).await {
+                        completed_all = false;
                         break;
                     }
-                    if !*state_handle.is_running.lock().unwrap() {
-                        break;
-                    }
 
-                    if evt.kind == "SPAWN_NATIVE_GAME" {
-                        if let Some(app_id) = &evt.app_id {
-                            let app_name = evt.app_name.clone().unwrap_or_else(|| "Game".into());
-                            let rel_exe = fetch_exe_online(app_id, &app_name).await;
-                            cleanup_dummy(&state_handle);
-                            match spawn_silent_native_game(app_id, &rel_exe) {
-                                Ok((child, dir, exe_name, pid)) => {
-                                    *state_handle.dummy_proc.lock().unwrap() = Some(child);
-                                    *state_handle.dummy_dir.lock().unwrap() = Some(dir);
+                    let next_ts = (current + 7.0).min(target);
+                    match send_video_progress(&http, &token, bn, &q.id, next_ts).await {
+                        Ok(res) => {
+                            current = next_ts;
+                            let server_done = res
+                                .pointer("/completed_at")
+                                .map(|v| !v.is_null())
+                                .unwrap_or(false)
+                                || current >= target;
 
-                                    msg_id += 1;
-                                    let set_pid_js = format!(
-                                        "window.__nativeGamePid = {}; window.__nativeGameExe = {:?};",
-                                        pid, exe_name
-                                    );
-                                    let _ = ws.send(Message::Text(json!({
-                                        "id": msg_id,
-                                        "method": "Runtime.evaluate",
-                                        "params": { "expression": set_pid_js }
-                                    }).to_string())).await;
+                            let _ = app_clone.emit(
+                                "studio-event",
+                                StudioEvent {
+                                    kind: "PROGRESS".into(),
+                                    quest_id: Some(q.id.clone()),
+                                    seconds_done: Some(current),
+                                    remaining_count: Some(remaining),
+                                    enrolled: Some(true),
+                                    completed: Some(server_done),
+                                    detail: Some(format!("Watching {}...", q.quest_name)),
+                                    ..Default::default()
+                                },
+                            );
 
-                                    let _ = app_clone.emit(
-                                        "studio-event",
-                                        StudioEvent {
-                                            kind: "ENGINE_INFO".into(),
-                                            app_id: Some(app_id.clone()),
-                                            exe_path: Some(format!("{} (PID: {})", exe_name, pid)),
-                                            proc_status: Some("Active".into()),
-                                            log: Some(format!("Running native process {} (PID: {}) for {}", exe_name, pid, app_name)),
-                                            quests: None, user: None, quest_id: evt.quest_id.clone(), app_name: None,
-                                            seconds_done: None, remaining_count: None, completed: None, enrolled: None, claimed: None,
-                                            running: None, state_label: None, detail: None,
-                                            connected: None, port: None, label: None,
-                                        },
-                                    );
-                                }
-                                Err(e) => {
-                                    let _ = app_clone.emit(
-                                        "studio-event",
-                                        StudioEvent {
-                                            kind: "LOG_ONLY".into(),
-                                            log: Some(format!("Native process error: {}", e)),
-                                            quests: None, user: None, quest_id: None, app_id: None, app_name: None,
-                                            exe_path: None, proc_status: None, seconds_done: None, remaining_count: None,
-                                            completed: None, enrolled: None, claimed: None, running: None,
-                                            state_label: None, detail: None, connected: None,
-                                            port: None, label: None,
-                                        },
-                                    );
-                                }
+                            if server_done {
+                                q.completed = true;
+                                break;
                             }
                         }
-                    } else if evt.kind == "STOP_NATIVE_GAME" {
-                        cleanup_dummy(&state_handle);
+                        Err(ApiError::RateLimited { retry_after }) => {
+                            let wait_ms =
+                                ((retry_after * 1000.0).ceil() as u64).clamp(1500, 20000);
+                            emit_log(
+                                &app_clone,
+                                format!("Video API rate limited — resuming in {:.1}s...", retry_after),
+                            );
+                            if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms)
+                                .await
+                            {
+                                completed_all = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            emit_log(&app_clone, format!("Video progress error: {}", e));
+                            break;
+                        }
+                    }
+
+                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 1200).await {
+                        completed_all = false;
+                        break;
+                    }
+                }
+            } else {
+                // Desktop Game / Stream / Activity via Gateway OP 2 + OP 3 + Heartbeat
+                let state_handle = app_clone.state::<AppState>();
+                let gw = match GatewaySession::connect(&token).await {
+                    Ok(session) => Arc::new(session),
+                    Err(e) => {
+                        emit_log(&app_clone, format!("Gateway error for {}: {}", q.quest_name, e));
+                        continue;
+                    }
+                };
+                *state_handle.gateway.lock().await = Some(Arc::clone(&gw));
+
+                if let Err(e) = gw.set_playing_presence(&q.app_id, &q.app_name).await {
+                    emit_log(&app_clone, format!("Presence update error: {}", e));
+                }
+
+                let exe_path = if q.task_type == "PLAY_ON_DESKTOP" {
+                    Some(fetch_win32_exe_name(&http, &token, bn, &q.app_id, &q.app_name).await)
+                } else {
+                    None
+                };
+
+                let _ = app_clone.emit(
+                    "studio-event",
+                    StudioEvent {
+                        kind: "ENGINE_INFO".into(),
+                        app_id: Some(q.app_id.clone()),
+                        exe_path: exe_path.clone(),
+                        proc_status: Some("Gateway Presence Active".into()),
+                        log: Some(format!(
+                            "Connected to Discord Gateway for {} ({}).",
+                            q.quest_name, q.task_type
+                        )),
+                        ..Default::default()
+                    },
+                );
+
+                let mut current = q.seconds_done;
+                let target = q.seconds_needed.max(1.0);
+
+                while !q.completed {
+                    if !wait_if_paused(&is_running, &is_paused, &run_gen, my_gen).await {
+                        completed_all = false;
+                        break;
+                    }
+
+                    let is_terminal = current >= target;
+                    let payload = match q.task_type.as_str() {
+                        "PLAY_ON_DESKTOP" => json!({
+                            "application_id": q.app_id,
+                            "executable_path": exe_path,
+                            "terminal": is_terminal
+                        }),
+                        "STREAM_ON_DESKTOP" => json!({
+                            "stream_key": format!("call:{}:{}", user.id, user.id),
+                            "terminal": is_terminal
+                        }),
+                        "PLAY_ACTIVITY" => json!({
+                            "stream_key": format!("call:{}:1", user.id),
+                            "terminal": is_terminal
+                        }),
+                        _ => json!({ "terminal": is_terminal }),
+                    };
+
+                    match send_quest_heartbeat(&http, &token, bn, &q.id, &payload).await {
+                        Ok(res) => {
+                            let server_val = res
+                                .pointer(&format!("/progress/{}/value", q.task_type))
+                                .and_then(|v| v.as_f64())
+                                .or_else(|| res.get("stream_progress_seconds").and_then(|v| v.as_f64()))
+                                .unwrap_or_else(|| (current + 25.0).min(target));
+
+                            current = server_val.max(current);
+                            let done = res
+                                .get("completed_at")
+                                .map(|v| !v.is_null())
+                                .unwrap_or(false)
+                                || current >= target;
+
+                            let _ = app_clone.emit(
+                                "studio-event",
+                                StudioEvent {
+                                    kind: "PROGRESS".into(),
+                                    quest_id: Some(q.id.clone()),
+                                    seconds_done: Some(current),
+                                    remaining_count: Some(remaining),
+                                    enrolled: Some(true),
+                                    completed: Some(done),
+                                    detail: Some(format!(
+                                        "Syncing {} via Gateway heartbeat...",
+                                        q.quest_name
+                                    )),
+                                    ..Default::default()
+                                },
+                            );
+
+                            if done {
+                                // Send terminal: true once if not already sent
+                                if !is_terminal {
+                                    let mut term_payload = payload.clone();
+                                    if let Some(obj) = term_payload.as_object_mut() {
+                                        obj.insert("terminal".into(), Value::Bool(true));
+                                    }
+                                    let _ = send_quest_heartbeat(&http, &token, bn, &q.id, &term_payload).await;
+                                }
+                                q.completed = true;
+                                break;
+                            }
+                        }
+                        Err(ApiError::RateLimited { retry_after }) => {
+                            let wait_ms =
+                                ((retry_after * 1000.0).ceil() as u64).clamp(2000, 30000);
+                            emit_log(
+                                &app_clone,
+                                format!("Heartbeat rate limited — resuming in {:.1}s...", retry_after),
+                            );
+                            if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms)
+                                .await
+                            {
+                                completed_all = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            emit_log(&app_clone, format!("Heartbeat error: {}", e));
+                        }
+                    }
+
+                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 25_000).await {
+                        completed_all = false;
+                        break;
+                    }
+                }
+
+                clear_gateway_session(&state_handle).await;
+            }
+
+            if !completed_all {
+                break;
+            }
+
+            if q.completed && auto_claim {
+                match claim_quest_reward(&http, &token, bn, &q.id, q.reward_platform).await {
+                    Ok(_) => {
                         let _ = app_clone.emit(
                             "studio-event",
                             StudioEvent {
-                                kind: "ENGINE_INFO".into(),
-                                proc_status: Some("Idle".into()),
-                                quests: None, user: None, quest_id: None, app_id: None, app_name: None,
-                                exe_path: None, seconds_done: None, remaining_count: None, completed: None, enrolled: None,
-                                claimed: None, running: None, state_label: None,
-                                detail: None, connected: None, port: None, label: None, log: None,
+                                kind: "PROGRESS".into(),
+                                quest_id: Some(q.id.clone()),
+                                completed: Some(true),
+                                claimed: Some(true),
+                                remaining_count: Some(remaining.saturating_sub(1)),
+                                log: Some(format!("Auto-claimed reward for {}!", q.quest_name)),
+                                ..Default::default()
                             },
                         );
                     }
-
-                    let finished = evt.kind == "STATE" && evt.running == Some(false);
-                    let _ = app_clone.emit("studio-event", evt);
-                    if finished {
-                        if *state_handle.run_generation.lock().unwrap() == my_gen {
-                            *state_handle.is_running.lock().unwrap() = false;
-                        }
-                        break;
+                    Err(ApiError::CaptchaRequired(_)) => {
+                        emit_log(
+                            &app_clone,
+                            format!(
+                                "{} completed! Captcha required to claim — opening Discord Quest Home...",
+                                q.quest_name
+                            ),
+                        );
+                        open_deep_link("discord://-/quest-home");
+                    }
+                    Err(e) => {
+                        emit_log(&app_clone, format!("Auto-claim note for {}: {}", q.quest_name, e));
                     }
                 }
             }
         }
 
-        if *state_handle.run_generation.lock().unwrap() == my_gen {
-            cleanup_dummy(&state_handle);
-            *state_handle.is_running.lock().unwrap() = false;
+        if run_gen.load(Ordering::Relaxed) == my_gen {
+            is_running.store(false, Ordering::Relaxed);
+            is_paused.store(false, Ordering::Relaxed);
+            let state_handle = app_clone.state::<AppState>();
+            clear_gateway_session(&state_handle).await;
+
+            let _ = app_clone.emit(
+                "studio-event",
+                StudioEvent {
+                    kind: "STATE".into(),
+                    running: Some(false),
+                    state_label: Some(if completed_all { "Completed" } else { "Stopped" }.into()),
+                    remaining_count: Some(0),
+                    detail: Some(if completed_all {
+                        "All queued quests finished!".into()
+                    } else {
+                        "Quest runner stopped.".into()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let _ = app_clone.emit(
+                "studio-event",
+                StudioEvent {
+                    kind: "ENGINE_INFO".into(),
+                    proc_status: Some("Idle".into()),
+                    ..Default::default()
+                },
+            );
         }
-        let _ = ws.close(None).await;
     });
 
     Ok(())
 }
 
-#[derive(Serialize)]
-struct UpdateInfo {
-    #[serde(rename = "updateAvailable")]
-    update_available: bool,
-    #[serde(rename = "currentVersion")]
-    current_version: String,
-    #[serde(rename = "latestVersion")]
-    latest_version: String,
-    #[serde(rename = "releaseUrl")]
-    release_url: String,
-    #[serde(rename = "downloadUrl")]
-    download_url: String,
-    notes: String,
-}
-
-fn parse_semver(v: &str) -> (u32, u32, u32) {
-    let clean = v.trim().trim_start_matches('v').trim_start_matches('V');
-    let parts: Vec<u32> = clean
-        .split('.')
-        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
-        .collect();
-    (
-        *parts.first().unwrap_or(&0),
-        *parts.get(1).unwrap_or(&0),
-        *parts.get(2).unwrap_or(&0),
-    )
-}
-
-async fn fetch_latest_release_via_redirect(client: &reqwest::Client) -> Option<(String, String)> {
-    let resp = client
-        .get("https://github.com/Beluga00x/Discord-Quest-Runner/releases/latest")
-        .send()
-        .await
-        .ok()?;
-    let final_url = resp.url().as_str().to_string();
-    let tag = final_url.rsplit("/releases/tag/").next()?.trim();
-    if tag.is_empty() || final_url == "https://github.com/Beluga00x/Discord-Quest-Runner/releases" {
-        return None;
-    }
-    Some((tag.to_string(), final_url))
-}
-
-async fn fetch_latest_commit_via_atom(client: &reqwest::Client) -> Option<(String, String)> {
-    let body = client
-        .get("https://github.com/Beluga00x/Discord-Quest-Runner/commits/main.atom")
-        .send()
-        .await
-        .ok()?
-        .text()
-        .await
-        .ok()?;
-
-    let entry_start = body.find("<entry>")?;
-    let entry = &body[entry_start..];
-    let sha = entry
-        .split("Grit::Commit/")
-        .nth(1)
-        .map(|s| s.chars().take_while(|c| c.is_ascii_hexdigit()).take(7).collect::<String>())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "main".to_string());
-
-    let msg = entry
-        .split("<title>")
-        .nth(1)
-        .and_then(|s| s.split("</title>").next())
-        .map(|s| {
-            s.trim()
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .chars()
-                .take(70)
-                .collect::<String>()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Connected to repository".to_string());
-
-    Some((sha, msg))
-}
-
-#[tauri::command]
-async fn check_github_update() -> Result<UpdateInfo, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .user_agent("BELUGA-Updater/6.0")
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let api_url = "https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/releases/latest";
-    if let Ok(resp) = client.get(api_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(data) = resp.json::<Value>().await {
-                let tag = data.get("tag_name").and_then(|v| v.as_str()).unwrap_or(&current);
-                let latest_clean = tag.trim().trim_start_matches('v').trim_start_matches('V').to_string();
-                let release_url = data
-                    .get("html_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("https://github.com/Beluga00x/Discord-Quest-Runner/releases")
-                    .to_string();
-                let notes = data
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("New update available on GitHub.")
-                    .chars()
-                    .take(220)
-                    .collect::<String>();
-
-                let mut download_url = String::new();
-                if let Some(assets) = data.get("assets").and_then(|a| a.as_array()) {
-                    for asset in assets {
-                        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        if name.to_lowercase().ends_with(".exe") {
-                            if let Some(url) = asset.get("browser_download_url").and_then(|u| u.as_str()) {
-                                download_url = url.to_string();
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                let is_newer = parse_semver(&latest_clean) > parse_semver(&current);
-                return Ok(UpdateInfo {
-                    update_available: is_newer,
-                    current_version: current,
-                    latest_version: latest_clean,
-                    release_url,
-                    download_url,
-                    notes,
-                });
-            }
-        }
-    }
-
-    if let Some((tag, release_url)) = fetch_latest_release_via_redirect(&client).await {
-        let latest_clean = tag.trim().trim_start_matches('v').trim_start_matches('V').to_string();
-        let is_newer = parse_semver(&latest_clean) > parse_semver(&current);
-        let download_url = format!(
-            "https://github.com/Beluga00x/Discord-Quest-Runner/releases/download/{}/DiscordQuestRunner.exe",
-            tag
-        );
-        return Ok(UpdateInfo {
-            update_available: is_newer,
-            current_version: current,
-            latest_version: latest_clean,
-            release_url,
-            download_url,
-            notes: "New update available on GitHub.".into(),
-        });
-    }
-
-    Ok(UpdateInfo {
-        update_available: false,
-        current_version: current.clone(),
-        latest_version: current,
-        release_url: "https://github.com/Beluga00x/Discord-Quest-Runner/releases".into(),
-        download_url: String::new(),
-        notes: String::new(),
-    })
-}
-
-fn update_temp_paths(current_exe: &Path) -> (PathBuf, PathBuf) {
-    let parent_dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
-    let stem = current_exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("DiscordQuestRunner");
-    (
-        parent_dir.join(format!("{}_new.exe", stem)),
-        parent_dir.join(format!("{}_old.exe", stem)),
-    )
-}
-
-fn cleanup_old_update_files() {
-    let Ok(current_exe) = std::env::current_exe() else {
-        return;
-    };
-    let (new_exe, old_exe) = update_temp_paths(&current_exe);
-    let _ = fs::remove_file(&new_exe);
-    if old_exe.exists() && fs::remove_file(&old_exe).is_err() {
-        // Retry briefly in case the previous process is still exiting
-        std::thread::spawn(move || {
-            for _ in 0..5 {
-                std::thread::sleep(Duration::from_millis(400));
-                if fs::remove_file(&old_exe).is_ok() || !old_exe.exists() {
-                    break;
-                }
-            }
-        });
-    }
-}
-
-#[tauri::command]
-async fn install_manual_update(app: AppHandle, download_url: String, release_url: String) -> Result<(), String> {
-    if download_url.is_empty() {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", &release_url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        return Ok(());
-    }
-
-    let client = reqwest::Client::builder()
-        .user_agent("BELUGA-Updater/6.0")
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let resp = client.get(&download_url).send().await.map_err(|e| format!("Download failed: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("GitHub download error: HTTP {}", resp.status()));
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-
-    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (new_exe, old_exe) = update_temp_paths(&current_exe);
-
-    let _ = fs::remove_file(&old_exe);
-    fs::write(&new_exe, &bytes).map_err(|e| format!("Failed to write update: {}", e))?;
-
-    // Windows allows renaming a running executable so the new one can take its place
-    fs::rename(&current_exe, &old_exe).map_err(|e| format!("Failed to swap old exe: {}", e))?;
-    if let Err(e) = fs::rename(&new_exe, &current_exe) {
-        let _ = fs::rename(&old_exe, &current_exe);
-        return Err(format!("Failed to finalize update: {}", e));
-    }
-
-    let _ = Command::new(&current_exe)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn();
-
-    app.exit(0);
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct GitHubLiveStatus {
-    connected: bool,
-    #[serde(rename = "repoName")]
-    repo_name: String,
-    #[serde(rename = "latestCommitMsg")]
-    latest_commit_msg: String,
-    #[serde(rename = "latestCommitSha")]
-    latest_commit_sha: String,
-    #[serde(rename = "latestRelease")]
-    latest_release: String,
-    stars: u64,
-    #[serde(rename = "syncedAt")]
-    synced_at: String,
-}
-
-#[tauri::command]
-async fn get_github_live_status(state: State<'_, AppState>) -> Result<GitHubLiveStatus, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("BELUGA-LiveSync/6.2")
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    // Prefer rate-limit-free GitHub web/Atom endpoints first so shared/CGNAT IPs never hit 403
-    let atom_commit = fetch_latest_commit_via_atom(&client).await;
-    let redirect_rel = fetch_latest_release_via_redirect(&client).await;
-
-    let mut commit_sha = String::from("main");
-    let mut commit_msg = String::from("Connected to repository");
-    let mut latest_rel = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let mut stars: u64 = 0;
-    let mut any_connected = false;
-
-    if let Some((sha, msg)) = atom_commit {
-        commit_sha = sha;
-        commit_msg = msg;
-        any_connected = true;
-    }
-    if let Some((tag, _)) = redirect_rel {
-        latest_rel = tag;
-        any_connected = true;
-    }
-
-    // Fall back to api.github.com if web/Atom endpoints were unavailable
-    if !any_connected {
-        let mut req = client.get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner");
-        if let Some(etag) = state.github_etag.lock().unwrap().clone() {
-            req = req.header("If-None-Match", etag);
-        }
-
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-
-        let repo_json: Value = if status.as_u16() == 304 {
-            state
-                .github_cached_json
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| json!({}))
-        } else if status.is_success() {
-            if let Some(new_etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
-                *state.github_etag.lock().unwrap() = Some(new_etag.to_string());
-            }
-            let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
-            *state.github_cached_json.lock().unwrap() = Some(parsed.clone());
-            parsed
-        } else {
-            return Err(format!("GitHub HTTP {}", status));
-        };
-
-        stars = repo_json.get("stargazers_count").and_then(|v| v.as_u64()).unwrap_or(0);
-
-        if let Ok(c_resp) = client
-            .get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/commits?per_page=1")
-            .send()
-            .await
-        {
-            if let Ok(arr) = c_resp.json::<Vec<Value>>().await {
-                if let Some(first) = arr.first() {
-                    if let Some(sha) = first.get("sha").and_then(|v| v.as_str()) {
-                        commit_sha = sha.chars().take(7).collect();
-                    }
-                    if let Some(msg) = first.pointer("/commit/message").and_then(|v| v.as_str()) {
-                        commit_msg = msg.lines().next().unwrap_or("Updated repository").chars().take(70).collect();
-                    }
-                }
-            }
-        }
-
-        if let Ok(r_resp) = client
-            .get("https://api.github.com/repos/Beluga00x/Discord-Quest-Runner/releases/latest")
-            .send()
-            .await
-        {
-            if r_resp.status().is_success() {
-                if let Ok(r_json) = r_resp.json::<Value>().await {
-                    if let Some(tag) = r_json.get("tag_name").and_then(|v| v.as_str()) {
-                        latest_rel = tag.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    Ok(GitHubLiveStatus {
-        connected: true,
-        repo_name: "Beluga00x/Discord-Quest-Runner".into(),
-        latest_commit_msg: commit_msg,
-        latest_commit_sha: commit_sha,
-        latest_release: latest_rel,
-        stars,
-        synced_at: format!("{}", now_secs),
-    })
-}
-
 fn main() {
-    cleanup_old_update_files();
+    let http = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(8)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .expect("Failed to build HTTP client");
 
     tauri::Builder::default()
         .manage(AppState {
-            dummy_proc: Mutex::new(None),
-            dummy_dir: Mutex::new(None),
-            active_port: Mutex::new(9222),
-            is_running: Mutex::new(false),
-            run_generation: Mutex::new(0),
-            github_etag: Mutex::new(None),
-            github_cached_json: Mutex::new(None),
+            http,
+            token: AsyncMutex::new(None),
+            user: AsyncMutex::new(None),
+            build_number: AsyncMutex::new(None),
+            is_running: Arc::new(AtomicBool::new(false)),
+            is_paused: Arc::new(AtomicBool::new(false)),
+            run_generation: Arc::new(AtomicU64::new(0)),
+            gateway: AsyncMutex::new(None),
+            cached_quests: AsyncMutex::new(Vec::new()),
+            leveldb_fp: AsyncMutex::new(None),
+            client_channel: AsyncMutex::new("discord".into()),
+            last_sync_at: AsyncMutex::new(None),
+            discovered_accounts: AsyncMutex::new(Vec::new()),
+            sync_lock: AsyncMutex::new(()),
+        })
+        .manage(updater::UpdaterState::default())
+        .setup(|app| {
+            std::thread::spawn(updater::cleanup_old_update_files);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = handle.state::<AppState>();
+                // Pre-authenticate and pre-fetch quests in parallel while WebView2 initializes
+                {
+                    let _sync_guard = st.sync_lock.lock().await;
+                    if let Ok((tok, _usr, bn)) = ensure_authenticated(&st, false).await {
+                        if let Ok(quests) = fetch_quests(&st.http, &tok, bn).await {
+                            *st.cached_quests.lock().await = quests;
+                            *st.last_sync_at.lock().await = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                let bn = fetch_client_build_number(&st.http).await;
+                *st.build_number.lock().await = Some(bn);
+            });
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             check_discord_connection,
-            restart_discord_with_debug,
+            rescan_discord_accounts,
+            get_accounts,
+            switch_account,
+            save_manual_token,
+            clear_saved_session,
             refresh_quests,
             open_quest_in_discord,
             accept_quest,
             run_quests,
+            pause_quests,
+            resume_quests,
             claim_rewards,
             stop_quests,
-            check_github_update,
-            install_manual_update,
-            get_github_live_status
+            updater::check_github_update,
+            updater::install_manual_update,
+            updater::get_github_live_status
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let was_running = *state.is_running.lock().unwrap();
-                let preferred = *state.active_port.lock().unwrap();
-                *state.is_running.lock().unwrap() = false;
-                cleanup_dummy(&state);
+                state.run_generation.fetch_add(1, Ordering::Relaxed);
+                state.is_running.store(false, Ordering::Relaxed);
+                state.is_paused.store(false, Ordering::Relaxed);
 
-                if was_running {
+                let has_gateway = state
+                    .gateway
+                    .try_lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+
+                if has_gateway {
                     api.prevent_close();
                     let app_handle = window.app_handle().clone();
                     let _ = window.hide();
                     tauri::async_runtime::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-                            if let Some((_, ws_url)) = find_ready_discord_ws(preferred).await {
-                                let _ = eval_and_get_str(
-                                    &ws_url,
-                                    "if (typeof window.__stopStudioRunner === 'function') { window.__stopStudioRunner(); } window.__studioRunnerActive = false; window.__studioCancelled = true;",
-                                    false,
-                                )
-                                .await;
-                            }
-                        })
+                        let st = app_handle.state::<AppState>();
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(1500),
+                            clear_gateway_session(&st),
+                        )
                         .await;
                         app_handle.exit(0);
                     });

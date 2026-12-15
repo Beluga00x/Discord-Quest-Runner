@@ -52,6 +52,42 @@
     </div>
   </div>
 
+  <!-- Account & Settings Modal -->
+  <div class="modal-backdrop" id="settings-modal">
+    <div class="modal-card wide">
+      <div class="modal-head-row">
+        <div>
+          <span class="qc-chip" id="set-client-badge">AUTO-DETECT</span>
+          <h3 class="modal-title" style="margin-top:6px;">Account &amp; Client Settings</h3>
+        </div>
+        <button id="set-close-btn" class="mini-icon-btn">✕</button>
+      </div>
+      <p class="modal-desc">
+        BELUGA automatically detects your active account from <b>Discord</b>, <b>PTB</b>, <b>Canary</b>, or <b>Phoenix</b> without restarting Discord.
+      </p>
+      <div class="settings-box">
+        <div class="settings-row">
+          <div>
+            <div class="det-lbl">ACTIVE CLIENT &amp; ACCOUNT</div>
+            <strong id="set-active-info">Checking...</strong>
+          </div>
+          <button id="set-rescan-btn" class="pill-btn primary sm">↻ Re-Scan Clients</button>
+        </div>
+      </div>
+      <div class="settings-box" style="margin-top:10px;">
+        <div class="det-lbl" style="margin-bottom:6px;">MANUAL TOKEN BACKUP (OPTIONAL)</div>
+        <div class="settings-token-row">
+          <input type="password" id="set-token-input" class="token-input" placeholder="Paste Discord token if Discord/Phoenix is not installed..." />
+          <button id="set-save-token-btn" class="pill-btn mint sm">Save Token</button>
+        </div>
+      </div>
+      <div class="modal-actions" style="margin-top:14px;">
+        <button id="set-clear-btn" class="pill-btn danger sm">Clear Saved Session</button>
+        <button id="set-done-btn" class="pill-btn ghost">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Quest Details Modal -->
   <div class="modal-backdrop" id="details-modal">
     <div class="modal-card wide">
@@ -118,15 +154,16 @@
         <div>
           <div class="brand-row">
             <span class="brand-name" id="brand-name">BELUGA</span>
-            <span class="version-chip" id="app-ver-chip">v2.0.5</span>
+            <span class="version-chip" id="app-ver-chip">v2.0.6</span>
             <button id="top-update-pill" class="upd-top-pill" style="display:none;" title="Update available">⬆
               Update</button>
           </div>
           <div class="conn-pill-row">
             <span id="conn-dot" class="status-dot amber"></span>
             <span id="conn-text">Checking Discord...</span>
-            <button id="restart-discord-btn" class="restart-pill-btn" title="Restart Discord to Connect">↻
-              Restart</button>
+            <button id="restart-discord-btn" class="restart-pill-btn" title="Re-scan Discord / Phoenix active account">↻
+              Re-Scan</button>
+            <button id="open-settings-btn" class="restart-pill-btn" title="Account &amp; Manual Token Settings">⚙</button>
             <span id="gh-live-pill" class="gh-live-pill" title="Real-time GitHub Sync Status">● GitHub Live</span>
           </div>
         </div>
@@ -166,6 +203,7 @@
     <div class="workspace-body">
       <!-- Left Vertical Navigation Sidebar -->
       <aside class="left-nav-rail">
+        <input type="text" id="quest-search-input" class="search-box side" placeholder="🔍 Search quests..." style="margin-bottom:8px;" />
         <div class="nav-group-label">QUESTS</div>
         <button class="side-tab active" data-filter="accepted">
           <span class="st-left"><span class="st-ico">▶</span> Accepted</span>
@@ -190,6 +228,23 @@
           <span class="st-left"><span class="st-ico">↻</span> App Updates</span>
           <span id="upd-dot-badge" class="upd-mini-dot" style="display:none;">●</span>
         </button>
+
+        <div class="nav-divider"></div>
+        <div class="acc-panel" id="acc-panel">
+          <div class="acc-active-card" id="acc-active-card" style="display:none;">
+            <div class="acc-ava-wrap">
+              <img id="acc-active-ava" class="acc-ava" src="" alt="" />
+              <span class="acc-online-dot"></span>
+            </div>
+            <div class="acc-meta">
+              <div class="acc-disp" id="acc-active-name">—</div>
+              <div class="acc-handle" id="acc-active-handle">@—</div>
+              <div class="acc-id" id="acc-active-id">ID: —</div>
+            </div>
+          </div>
+          <div class="acc-hdr" id="acc-list-hdr">ACCOUNTS (0)</div>
+          <div class="acc-list" id="acc-list"></div>
+        </div>
 
       </aside>
 
@@ -243,7 +298,7 @@
         <section class="updates-panel" id="updates-panel" style="display: none;">
           <div class="upd-card-box">
             <h3 class="upd-card-title">App Updates</h3>
-            <div class="upd-card-ver" id="upd-card-ver">Current version: v2.0.5 (GitHub: Beluga00x/Discord-Quest-Runner)
+            <div class="upd-card-ver" id="upd-card-ver">Current version: v2.0.6 (GitHub: Beluga00x/Discord-Quest-Runner)
             </div>
             <div class="gh-live-grid">
               <div class="gh-stat-box">
@@ -284,7 +339,7 @@
         <!-- Quests Deck Grid -->
         <main class="deck-grid" id="quests-grid">
           <div class="empty-card">
-            Waiting to connect to Discord... Click <b>↻ Restart</b> at the top if Discord is already open.
+            Connecting to Discord / Phoenix... Click <b>↻ Re-Scan</b> at the top or <b>⚙</b> to enter a token manually.
           </div>
         </main>
       </div>

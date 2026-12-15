@@ -7,9 +7,13 @@ let searchQuery = "";
 let logCount = 0;
 let isDiscordConnected = false;
 let isRunnerActive = false;
+let isRunnerPaused = false;
 let isAcceptingAll = false;
 let lockedTargetQuestId = null;
 let pendingRestartAction = null;
+let lastQuestSignature = "";
+let detectedChannel = "";
+let detectedUsername = "";
 
 // Live smooth timer state for the currently active quest
 let activeQuestId = null;
@@ -53,7 +57,19 @@ const stopAllBtn = document.getElementById("stop-all-btn");
 const refreshBtn = document.getElementById("refresh-btn");
 const claimAllBtn = document.getElementById("claim-all-btn");
 const restartDiscordBtn = document.getElementById("restart-discord-btn");
+const openSettingsBtn = document.getElementById("open-settings-btn");
+const questSearchInput = document.getElementById("quest-search-input");
 const optAutoclaim = document.getElementById("opt-autoclaim");
+
+const settingsModal = document.getElementById("settings-modal");
+const setCloseBtn = document.getElementById("set-close-btn");
+const setDoneBtn = document.getElementById("set-done-btn");
+const setRescanBtn = document.getElementById("set-rescan-btn");
+const setActiveInfo = document.getElementById("set-active-info");
+const setClientBadge = document.getElementById("set-client-badge");
+const setTokenInput = document.getElementById("set-token-input");
+const setSaveTokenBtn = document.getElementById("set-save-token-btn");
+const setClearBtn = document.getElementById("set-clear-btn");
 
 
 const restartModal = document.getElementById("restart-modal");
@@ -76,6 +92,9 @@ function addLog(msg) {
   const now = new Date().toLocaleTimeString();
   line.innerHTML = `<span class="log-time">[${now}]</span>${escapeHtml(msg)}`;
   consoleLogs.appendChild(line);
+  while (consoleLogs.children.length > 150) {
+    consoleLogs.removeChild(consoleLogs.firstChild);
+  }
   consoleLogs.scrollTop = consoleLogs.scrollHeight;
 }
 
@@ -364,6 +383,10 @@ function renderQuests() {
       stateClass = "running";
       stateText = "RUNNING";
       btnHtml = `<span style="font-size:10.5px;color:#38bdf8;font-weight:700;">Running...</span>`;
+    } else if (q.isInteractive) {
+      stateClass = "interactive";
+      stateText = "INTERACTIVE";
+      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Open</button>`;
     } else if (q.claimed) {
       stateClass = "claimed";
       stateText = "CLAIMED ✓";
@@ -412,22 +435,17 @@ async function ensureConnectedWithPermission() {
     return true;
   }
 
-  return new Promise((resolve) => {
-    askRestartPermission(
-      "Permission to Restart Discord",
-      "Discord is not connected yet. Would you like BELUGA to restart Discord now with its local debug bridge so your quests can sync and run?",
-      async () => {
-        try {
-          await invoke("restart_discord_with_debug");
-          await invoke("refresh_quests");
-          resolve(true);
-        } catch (err) {
-          addLog(`Restart error: ${err}`);
-          resolve(false);
-        }
-      }
-    );
-  });
+  try {
+    const rescan = await invoke("rescan_discord_accounts");
+    if (rescan && rescan.connected) {
+      isDiscordConnected = true;
+      return true;
+    }
+  } catch (_) { }
+
+  addLog("No Discord / Phoenix session detected. Open ⚙ Settings to enter a manual token.");
+  if (settingsModal) settingsModal.classList.add("open");
+  return false;
 }
 
 window.openQuestInDiscord = async (questId) => {
@@ -633,7 +651,7 @@ listen("studio-event", (event) => {
       brandNameEl.textContent = data.user.username;
       brandNameEl.title = data.user.handle ? `${data.user.username} (@${data.user.handle})` : data.user.username;
     }
-    allQuests = data.quests.map(q => {
+    const newList = data.quests.map(q => {
       if (isRunnerActive && q.id === activeQuestId && !q.completed) {
         q.isRunning = true;
         const serverDone = q.secondsDone || 0;
@@ -646,7 +664,15 @@ listen("studio-event", (event) => {
       }
       return q;
     });
-    renderQuests();
+    const sig = newList.map(q => `${q.id}:${Math.floor(q.secondsDone || 0)}:${q.enrolled}:${q.completed}:${q.claimed}:${q.isRunning}`).join("|");
+    allQuests = newList;
+    if (sig !== lastQuestSignature) {
+      lastQuestSignature = sig;
+      renderQuests();
+    }
+    try {
+      localStorage.setItem("beluga_cached_quests", JSON.stringify({ userId: data.user?.id || "", quests: newList }));
+    } catch (_) { }
   } else if (kind === "PROGRESS") {
     if (lockedTargetQuestId && data.questId && data.questId !== lockedTargetQuestId) {
       return;
@@ -725,8 +751,9 @@ listen("studio-event", (event) => {
   } else if (kind === "STATE") {
     const running = Boolean(data.running);
     isRunnerActive = running;
+    isRunnerPaused = running && String(data.stateLabel || "").toLowerCase() === "paused";
     runAllBtn.disabled = running;
-    runAllBtn.textContent = running ? "● Running..." : "▶ Start All";
+    runAllBtn.textContent = running ? (isRunnerPaused ? "⏸ Paused" : "● Running...") : "▶ Start All";
     stopAllBtn.disabled = !running;
     heroState.textContent = (data.stateLabel || (running ? "RUNNING" : "IDLE")).toUpperCase();
     heroState.className = `live-tag ${running ? "running" : data.stateLabel === "Completed" ? "done" : ""}`;
@@ -765,10 +792,15 @@ listen("studio-event", (event) => {
     }
     if (data.connected) {
       connDot.className = "status-dot green";
-      connText.textContent = `Connected • Port ${data.port || 9222}`;
+      connText.textContent = data.label ? `Connected • ${data.label}` : "Connected • Direct API";
+      if (setActiveInfo) setActiveInfo.textContent = data.label || "Connected";
+      if (setClientBadge && data.label) {
+        setClientBadge.textContent = data.label.split("•")[0].trim().toUpperCase();
+      }
     } else {
       connDot.className = "status-dot amber";
       connText.textContent = data.label || "Not Connected";
+      if (setActiveInfo) setActiveInfo.textContent = "Not Connected";
     }
     updateSmartGuide();
   }
@@ -843,36 +875,181 @@ refreshBtn.addEventListener("click", async () => {
 
 if (claimAllBtn) { claimAllBtn.addEventListener("click", () => window.claimAllQuests()); }
 
-restartDiscordBtn.addEventListener("click", () => {
-  askRestartPermission(
-    "Permission to Restart Discord",
-    "Are you sure you want to close and restart Discord now so BELUGA can connect to it?",
-    async () => {
-      try {
-        await invoke("restart_discord_with_debug");
-        await invoke("refresh_quests");
-      } catch (err) {
-        addLog(`Restart error: ${err}`);
-      }
+function avatarUrlFor(acc) {
+  if (acc && acc.id && acc.avatar) {
+    return `https://cdn.discordapp.com/avatars/${acc.id}/${acc.avatar}.png?size=64`;
+  }
+  const idx = acc && acc.id ? Number(BigInt(acc.id) % 5n) : 0;
+  return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
+}
+
+function renderAccountsPanel(accounts) {
+  const hdrEl = document.getElementById("acc-list-hdr");
+  const listEl = document.getElementById("acc-list");
+  const cardEl = document.getElementById("acc-active-card");
+  if (!hdrEl || !listEl || !cardEl || !Array.isArray(accounts)) return;
+
+  hdrEl.textContent = `ACCOUNTS (${accounts.length})`;
+  const active = accounts.find(a => a.active) || accounts[0];
+  if (active) {
+    cardEl.style.display = "flex";
+    document.getElementById("acc-active-ava").src = avatarUrlFor(active);
+    document.getElementById("acc-active-name").textContent = active.username || active.handle;
+    document.getElementById("acc-active-handle").textContent = `@${active.handle || active.username}`;
+    document.getElementById("acc-active-id").textContent = `ID: ${active.id}`;
+  } else {
+    cardEl.style.display = "none";
+  }
+
+  listEl.innerHTML = accounts.map(acc => `
+    <div class="acc-row ${acc.active ? "is-active" : ""}">
+      <div class="acc-row-left">
+        <img class="acc-mini-ava" src="${avatarUrlFor(acc)}" alt="" />
+        <span class="acc-row-name" title="@${escapeHtml(acc.handle || acc.username)} (${escapeHtml(acc.channel)})">@${escapeHtml(acc.handle || acc.username)}</span>
+      </div>
+      ${acc.active
+        ? `<span class="acc-btn-active">Active</span>`
+        : `<button class="acc-btn-switch" onclick="switchAccount('${acc.id}')">Switch</button>`}
+    </div>
+  `).join("");
+}
+
+async function loadAccountsPanel() {
+  try {
+    const accounts = await invoke("get_accounts");
+    renderAccountsPanel(accounts);
+    try {
+      localStorage.setItem("beluga_cached_accounts", JSON.stringify(accounts));
+    } catch (_) { }
+  } catch (_) { }
+}
+
+window.switchAccount = async (userId) => {
+  addLog("Switching Discord account...");
+  try {
+    const res = await invoke("switch_account", { userId });
+    if (res && res.connected) {
+      isDiscordConnected = true;
+      connDot.className = "status-dot green";
+      connText.textContent = `Connected • ${res.channel} • ${res.username}`;
+      if (setActiveInfo) setActiveInfo.textContent = `${res.channel} • ${res.username}`;
+      lastQuestSignature = "";
+      await loadAccountsPanel();
     }
-  );
+  } catch (err) {
+    addLog(`Switch account error: ${err}`);
+  }
+};
+
+restartDiscordBtn.addEventListener("click", async () => {
+  addLog("Re-scanning Discord & Phoenix clients for active account...");
+  try {
+    const res = await invoke("rescan_discord_accounts");
+    if (res && res.connected) {
+      isDiscordConnected = true;
+      connDot.className = "status-dot green";
+      connText.textContent = `Connected • ${res.channel || "discord"} • ${res.username || ""}`;
+      await loadAccountsPanel();
+    }
+  } catch (err) {
+    addLog(`Re-scan error: ${err}`);
+  }
 });
 
+questSearchInput?.addEventListener("input", (e) => {
+  searchQuery = (e.target.value || "").trim().toLowerCase();
+  renderQuests();
+});
+
+openSettingsBtn?.addEventListener("click", () => {
+  if (settingsModal) settingsModal.classList.add("open");
+});
+setCloseBtn?.addEventListener("click", () => settingsModal?.classList.remove("open"));
+setDoneBtn?.addEventListener("click", () => settingsModal?.classList.remove("open"));
+settingsModal?.addEventListener("click", (e) => {
+  if (e.target === settingsModal) settingsModal.classList.remove("open");
+});
+setRescanBtn?.addEventListener("click", async () => {
+  setRescanBtn.disabled = true;
+  setRescanBtn.textContent = "Scanning...";
+  try {
+    const res = await invoke("rescan_discord_accounts");
+    if (res && res.connected) {
+      isDiscordConnected = true;
+      if (setActiveInfo) setActiveInfo.textContent = `${res.channel} • ${res.username}`;
+      if (setClientBadge) setClientBadge.textContent = String(res.channel || "AUTO").toUpperCase();
+    }
+  } catch (err) {
+    addLog(`Re-scan failed: ${err}`);
+  } finally {
+    setRescanBtn.disabled = false;
+    setRescanBtn.textContent = "↻ Re-Scan Clients";
+  }
+});
+setSaveTokenBtn?.addEventListener("click", async () => {
+  const tok = (setTokenInput?.value || "").trim();
+  if (!tok) return;
+  setSaveTokenBtn.disabled = true;
+  try {
+    const res = await invoke("save_manual_token", { token: tok });
+    if (res && res.connected) {
+      isDiscordConnected = true;
+      if (setTokenInput) setTokenInput.value = "";
+      if (setActiveInfo) setActiveInfo.textContent = `manual • ${res.username}`;
+      await invoke("refresh_quests", { silent: false });
+      settingsModal?.classList.remove("open");
+    }
+  } catch (err) {
+    addLog(`Manual token error: ${err}`);
+  } finally {
+    setSaveTokenBtn.disabled = false;
+  }
+});
+setClearBtn?.addEventListener("click", async () => {
+  try {
+    await invoke("clear_saved_session");
+    isDiscordConnected = false;
+    allQuests = [];
+    lastQuestSignature = "";
+    renderQuests();
+  } catch (err) {
+    addLog(`Clear session error: ${err}`);
+  }
+});
+
+// Hydrate cached accounts & quests immediately (first frame paint) before DOMContentLoaded
+try {
+  const cachedAcc = JSON.parse(localStorage.getItem("beluga_cached_accounts") || "null");
+  if (Array.isArray(cachedAcc) && cachedAcc.length > 0) {
+    renderAccountsPanel(cachedAcc);
+  }
+  const cachedQ = JSON.parse(localStorage.getItem("beluga_cached_quests") || "null");
+  if (cachedQ && Array.isArray(cachedQ.quests) && cachedQ.quests.length > 0) {
+    allQuests = cachedQ.quests;
+    lastQuestSignature = allQuests.map(q => `${q.id}:${Math.floor(q.secondsDone || 0)}:${q.enrolled}:${q.completed}:${q.claimed}:${q.isRunning}`).join("|");
+    renderQuests();
+  }
+} catch (_) { }
+
 window.addEventListener("DOMContentLoaded", async () => {
-  addLog("BELUGA v2.0.5 ready. Checking Discord connection...");
+  addLog("BELUGA v2.0.6 ready. Detecting Discord / Phoenix session...");
   try {
     const status = await invoke("check_discord_connection");
     isDiscordConnected = status.connected;
     if (status.connected) {
       connDot.className = "status-dot green";
-      connText.textContent = `Connected • Port ${status.port}`;
-      addLog(`Connected to Discord on port ${status.port}. Syncing quests...`);
+      const label = status.channel ? `${status.channel} • ${status.username}` : "Direct API";
+      connText.textContent = `Connected • ${label}`;
+      if (setActiveInfo) setActiveInfo.textContent = label;
+      if (setClientBadge && status.channel) setClientBadge.textContent = status.channel.toUpperCase();
+      addLog(`Connected (${label}). Syncing quests...`);
       await invoke("refresh_quests");
+      setTimeout(loadAccountsPanel, 80);
     } else {
       connDot.className = "status-dot amber";
       connText.textContent = "Not Connected";
       updateSmartGuide();
-      addLog("Discord is not connected yet. Click '↻ Restart' to connect.");
+      addLog("No active Discord / Phoenix session found. Click '↻ Re-Scan' or '⚙' to set a token.");
     }
   } catch (err) {
     addLog(`Startup check error: ${err}`);
@@ -902,7 +1079,7 @@ async function checkForGitHubUpdates() {
   } catch (_) { }
 }
 
-setTimeout(checkForGitHubUpdates, 1200);
+setTimeout(checkForGitHubUpdates, 4500);
 // --- Dedicated App Updates Panel & Manual Check ---
 const updatesPanel = document.getElementById("updates-panel");
 const manualCheckBtn = document.getElementById("manual-check-upd-btn");
@@ -1002,7 +1179,7 @@ manualOpenGhBtn?.addEventListener("click", async () => {
   await invoke("install_manual_update", { downloadUrl: "", releaseUrl: url });
 });
 
-setTimeout(() => runManualUpdateCheck(false), 1500);
+// Deferred so startup CPU/network goes 100% to Discord quest sync first
 // --- Real-Time GitHub Repository Live Sync (Polls every 2m with quick retry on startup) ---
 let lastKnownSha = null;
 let ghRetryCount = 0;
@@ -1063,7 +1240,7 @@ async function syncGitHubLive() {
   }
 }
 
-setTimeout(syncGitHubLive, 1000);
+setTimeout(syncGitHubLive, 5000);
 setInterval(() => {
   syncGitHubLive();
   runManualUpdateCheck(false);
@@ -1142,4 +1319,4 @@ async function runAutoSyncTick() {
   }
 }
 
-setInterval(runAutoSyncTick, 1000);
+setInterval(runAutoSyncTick, 3000);
