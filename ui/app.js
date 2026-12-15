@@ -384,10 +384,6 @@ function renderQuests() {
       stateClass = "running";
       stateText = "RUNNING";
       btnHtml = `<span style="font-size:10.5px;color:#38bdf8;font-weight:700;">Running...</span>`;
-    } else if (q.isInteractive) {
-      stateClass = "interactive";
-      stateText = "INTERACTIVE";
-      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Open</button>`;
     } else if (q.claimed) {
       stateClass = "claimed";
       stateText = "CLAIMED ✓";
@@ -397,7 +393,15 @@ function renderQuests() {
       stateText = "COMPLETED";
       btnHtml = `<button class="qc-action claim" onclick="event.stopPropagation(); claimSingleQuest('${q.id}')">Claim</button>`;
     } else if (!q.enrolled) {
-      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); acceptQuest('${q.id}')">Accept</button>`;
+      if (q.isInteractive) {
+        stateClass = "interactive";
+        stateText = "INTERACTIVE";
+      }
+      btnHtml = `<button id="q-accept-${q.id}" class="qc-action accept" onclick="event.stopPropagation(); acceptQuest('${q.id}')">Accept</button>`;
+    } else if (q.isInteractive) {
+      stateClass = "interactive";
+      stateText = "INTERACTIVE";
+      btnHtml = `<button class="qc-action accept" onclick="event.stopPropagation(); openQuestInDiscord('${q.id}')">Open</button>`;
     }
 
     return `
@@ -462,11 +466,37 @@ window.openQuestInDiscord = async (questId) => {
 window.acceptQuest = async (questId) => {
   if (!(await ensureConnectedWithPermission())) return;
   const q = allQuests.find(x => x.id === questId);
+  const btn = document.getElementById(`q-accept-${questId}`);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳...";
+  }
   addLog(`Accepting quest: ${q ? q.questName : questId}...`);
   try {
-    await invoke("accept_quest", { questId, skipRefresh: false });
+    const res = await invoke("accept_quest", { questId, skipRefresh: false });
+    if (res && res.ok) {
+      if (q) q.enrolled = true;
+      lastQuestSignature = "";
+      renderQuests();
+    } else {
+      const msg = res?.message || "Needs confirmation in Discord";
+      if (heroSub) heroSub.textContent = msg;
+      addLog(msg);
+      if (res?.needsDiscord) {
+        await invoke("open_quest_in_discord", { questId });
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Accept";
+      }
+    }
   } catch (err) {
     addLog(`Accept quest error: ${err}`);
+    if (heroSub) heroSub.textContent = `Accept error: ${err}`;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Accept";
+    }
   }
 };
 

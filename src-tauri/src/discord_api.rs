@@ -10,8 +10,10 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-const FALLBACK_BUILD_NUMBER: u64 = 381234;
-const DISCORD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9181 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36";
+pub const FALLBACK_BUILD_NUMBER: u64 = 695694;
+const DISCORD_CLIENT_VERSION: &str = "1.0.9274";
+const DISCORD_ELECTRON_VERSION: &str = "35.3.0";
+const DISCORD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9274 Chrome/134.0.6998.205 Electron/35.3.0 Safari/537.36";
 
 pub const SUPPORTED_TASK_TYPES: [&str; 5] = [
     "WATCH_VIDEO",
@@ -57,6 +59,10 @@ pub struct ParsedQuest {
     pub is_running: bool,
     #[serde(rename = "isInteractive")]
     pub is_interactive: bool,
+    #[serde(skip_serializing)]
+    pub enrolled_at_ms: Option<i64>,
+    #[serde(skip_serializing)]
+    pub traffic_metadata_raw: Option<String>,
     #[serde(skip_serializing)]
     pub traffic_metadata_sealed: Option<String>,
     #[serde(skip_serializing)]
@@ -141,15 +147,15 @@ pub fn build_super_properties(build_number: u64) -> String {
         "os": "Windows",
         "browser": "Discord Client",
         "release_channel": "stable",
-        "client_version": "1.0.9181",
+        "client_version": DISCORD_CLIENT_VERSION,
         "os_version": "10.0.22631",
         "os_arch": "x64",
         "app_arch": "x64",
         "system_locale": "en-US",
         "browser_user_agent": DISCORD_USER_AGENT,
-        "browser_version": "32.2.7",
+        "browser_version": DISCORD_ELECTRON_VERSION,
         "client_build_number": build_number,
-        "native_build_number": 58420,
+        "native_build_number": 68200,
         "client_event_source": null
     });
     general_purpose::STANDARD.encode(props.to_string().as_bytes())
@@ -424,10 +430,12 @@ pub fn parse_quests_payload(val: &Value) -> Vec<ParsedQuest> {
             (false, String::new())
         };
 
-        let enrolled = user_status
+        let enrolled_at_ms = user_status
             .get("enrolled_at")
-            .map(|v| !v.is_null())
-            .unwrap_or(false);
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis());
+        let enrolled = enrolled_at_ms.is_some();
         let completed = user_status
             .get("completed_at")
             .map(|v| !v.is_null())
@@ -438,6 +446,10 @@ pub fn parse_quests_payload(val: &Value) -> Vec<ParsedQuest> {
             .map(|v| !v.is_null())
             .unwrap_or(false);
 
+        let traffic_metadata_raw = q
+            .get("traffic_metadata_raw")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let traffic_metadata_sealed = q
             .get("traffic_metadata_sealed")
             .and_then(|v| v.as_str())
@@ -460,6 +472,8 @@ pub fn parse_quests_payload(val: &Value) -> Vec<ParsedQuest> {
             expires_label,
             is_running: false,
             is_interactive,
+            enrolled_at_ms,
+            traffic_metadata_raw,
             traffic_metadata_sealed,
             reward_platform,
         });
@@ -490,32 +504,63 @@ pub async fn enroll_quest(
     token: &str,
     build_number: u64,
     quest_id: &str,
+    traffic_metadata_raw: Option<&str>,
     traffic_metadata_sealed: Option<&str>,
 ) -> Result<Value, ApiError> {
     let headers = build_discord_headers(token, build_number).map_err(ApiError::Network)?;
-    let mut body = json!({
-        "location": 11,
-        "is_targeted": false
-    });
-    if let Some(sealed) = traffic_metadata_sealed {
-        if !sealed.is_empty() {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("metadata_raw".into(), Value::Null);
-                obj.insert("metadata_sealed".into(), Value::String(sealed.to_string()));
+    let url = format!("https://discord.com/api/v9/quests/{}/enroll", quest_id);
+
+    let mut bodies: Vec<Value> = Vec::new();
+    let has_sealed = traffic_metadata_sealed.map(|s| !s.is_empty()).unwrap_or(false);
+    let has_raw = traffic_metadata_raw.map(|s| !s.is_empty()).unwrap_or(false);
+
+    if has_sealed || has_raw {
+        bodies.push(json!({
+            "location": 11,
+            "is_targeted": false,
+            "metadata_raw": traffic_metadata_raw,
+            "metadata_sealed": traffic_metadata_sealed
+        }));
+        bodies.push(json!({
+            "location": 11,
+            "is_targeted": false,
+            "metadata_raw": Value::Null,
+            "metadata_sealed": traffic_metadata_sealed,
+            "traffic_metadata_raw": traffic_metadata_raw,
+            "traffic_metadata_sealed": traffic_metadata_sealed
+        }));
+    }
+    bodies.push(json!({ "location": 11, "is_targeted": false }));
+    bodies.push(json!({ "location": 11 }));
+    bodies.push(json!({ "location": 1 }));
+    bodies.push(json!({}));
+
+    let mut last_err = ApiError::Http {
+        status: 400,
+        message: "Enroll rejected".into(),
+    };
+
+    for body in bodies {
+        let resp = client
+            .post(&url)
+            .headers(headers.clone())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+
+        match parse_discord_response(resp).await {
+            Ok(val) => return Ok(val),
+            Err(e @ ApiError::Unauthorized)
+            | Err(e @ ApiError::RateLimited { .. })
+            | Err(e @ ApiError::CaptchaRequired(_)) => return Err(e),
+            Err(e) => {
+                last_err = e;
             }
         }
     }
 
-    let url = format!("https://discord.com/api/v9/quests/{}/enroll", quest_id);
-    let resp = client
-        .post(&url)
-        .headers(headers)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| ApiError::Network(e.to_string()))?;
-
-    parse_discord_response(resp).await
+    Err(last_err)
 }
 
 pub async fn send_video_progress(
@@ -567,15 +612,84 @@ pub async fn claim_quest_reward(
 ) -> Result<Value, ApiError> {
     let headers = build_discord_headers(token, build_number).map_err(ApiError::Network)?;
     let url = format!("https://discord.com/api/v9/quests/{}/claim-reward", quest_id);
-    let resp = client
-        .post(&url)
-        .headers(headers)
-        .json(&json!({ "platform": platform, "location": 11 }))
+    let bodies = [
+        json!({ "platform": platform, "location": 11 }),
+        json!({ "platform": 0, "location": 11 }),
+        json!({ "platform": 0, "location": 1 }),
+    ];
+
+    let mut last_err = ApiError::Http {
+        status: 400,
+        message: "Claim rejected".into(),
+    };
+
+    for body in bodies {
+        let resp = client
+            .post(&url)
+            .headers(headers.clone())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+
+        match parse_discord_response(resp).await {
+            Ok(val) => return Ok(val),
+            Err(e @ ApiError::Unauthorized)
+            | Err(e @ ApiError::RateLimited { .. })
+            | Err(e @ ApiError::CaptchaRequired(_)) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Fetches a real DM or Guild Voice channel ID for `STREAM_ON_DESKTOP` / `PLAY_ACTIVITY` heartbeats.
+pub async fn fetch_any_channel_id(
+    client: &reqwest::Client,
+    token: &str,
+    build_number: u64,
+) -> Option<String> {
+    let headers = build_discord_headers(token, build_number).ok()?;
+    if let Ok(resp) = client
+        .get("https://discord.com/api/v9/users/@me/channels")
+        .headers(headers.clone())
         .send()
         .await
-        .map_err(|e| ApiError::Network(e.to_string()))?;
-
-    parse_discord_response(resp).await
+    {
+        if let Ok(arr) = resp.json::<Vec<Value>>().await {
+            if let Some(id) = arr.first().and_then(|c| c.get("id")).and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(resp) = client
+        .get("https://discord.com/api/v9/users/@me/guilds")
+        .headers(headers.clone())
+        .send()
+        .await
+    {
+        if let Ok(guilds) = resp.json::<Vec<Value>>().await {
+            for g in guilds.iter().take(5) {
+                if let Some(gid) = g.get("id").and_then(|v| v.as_str()) {
+                    let ch_url = format!("https://discord.com/api/v9/guilds/{}/channels", gid);
+                    if let Ok(c_resp) = client.get(&ch_url).headers(headers.clone()).send().await {
+                        if let Ok(chs) = c_resp.json::<Vec<Value>>().await {
+                            for ch in chs {
+                                if ch.get("type").and_then(|v| v.as_u64()) == Some(2) {
+                                    if let Some(cid) = ch.get("id").and_then(|v| v.as_str()) {
+                                        return Some(cid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Fetches a Windows executable name for `app_id` from Discord's public applications endpoint.
@@ -599,7 +713,8 @@ pub async fn fetch_win32_exe_name(
                             let is_win = exe.get("os").and_then(|v| v.as_str()) == Some("win32");
                             if is_win {
                                 if let Some(name) = exe.get("name").and_then(|v| v.as_str()) {
-                                    let normalized = name.replace('/', "\\");
+                                    let cleaned = name.trim_start_matches('>').trim();
+                                    let normalized = cleaned.replace('/', "\\");
                                     return format!("C:\\Games\\{}\\{}", sanitize_folder(app_name), normalized);
                                 }
                             }
@@ -636,7 +751,11 @@ pub struct GatewaySession {
 }
 
 impl GatewaySession {
-    pub async fn connect(token: &str) -> Result<Self, String> {
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    pub async fn connect(token: &str, build_number: u64) -> Result<Self, String> {
         let (ws, _) = connect_async("wss://gateway.discord.gg/?v=9&encoding=json")
             .await
             .map_err(|e| format!("Gateway connect failed: {}", e))?;
@@ -648,7 +767,7 @@ impl GatewaySession {
         // Wait for OP 10 Hello to get heartbeat_interval
         let mut heartbeat_ms: u64 = 41250;
         if let Ok(Some(Ok(Message::Text(hello_txt)))) =
-            tokio::time::timeout(Duration::from_secs(5), read.next()).await
+            tokio::time::timeout(Duration::from_secs(6), read.next()).await
         {
             if let Ok(val) = serde_json::from_str::<Value>(&hello_txt) {
                 if val.get("op").and_then(|v| v.as_u64()) == Some(10) {
@@ -659,16 +778,26 @@ impl GatewaySession {
             }
         }
 
-        // Send OP 2 Identify
+        // Send OP 2 Identify with full Discord Desktop properties
         let identify = json!({
             "op": 2,
             "d": {
-                "token": token,
+                "token": token.trim(),
                 "capabilities": 30717,
                 "properties": {
                     "os": "Windows",
                     "browser": "Discord Client",
-                    "device": ""
+                    "release_channel": "stable",
+                    "client_version": DISCORD_CLIENT_VERSION,
+                    "os_version": "10.0.22631",
+                    "os_arch": "x64",
+                    "app_arch": "x64",
+                    "system_locale": "en-US",
+                    "browser_user_agent": DISCORD_USER_AGENT,
+                    "browser_version": DISCORD_ELECTRON_VERSION,
+                    "client_build_number": build_number,
+                    "native_build_number": 68200,
+                    "client_event_source": null
                 },
                 "presence": {
                     "status": "online",
@@ -689,11 +818,44 @@ impl GatewaySession {
                 .map_err(|e| format!("Gateway Identify failed: {}", e))?;
         }
 
+        // Wait for OP 0 READY before sending OP 3 Presence Update
+        let mut seq: Option<u64> = None;
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < ready_deadline {
+            match tokio::time::timeout(Duration::from_secs(3), read.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if let Some(s) = v.get("s").and_then(|x| x.as_u64()) {
+                            seq = Some(s);
+                        }
+                        let op = v.get("op").and_then(|x| x.as_u64());
+                        let t = v.get("t").and_then(|x| x.as_str());
+                        if op == Some(1) {
+                            let hb_payload = json!({ "op": 1, "d": seq });
+                            let mut w = write.lock().await;
+                            let _ = w.send(Message::Text(hb_payload.to_string())).await;
+                        } else if op == Some(9) {
+                            return Err("Gateway rejected Identify (OP 9 Invalid Session)".into());
+                        } else if op == Some(0) && t == Some("READY") {
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    let reason = frame
+                        .map(|f| format!("{} {}", f.code, f.reason))
+                        .unwrap_or_else(|| "closed".into());
+                    return Err(format!("Gateway closed during Identify ({})", reason));
+                }
+                Ok(None) => return Err("Gateway stream ended during Identify".into()),
+                _ => {}
+            }
+        }
+
         // Spawn background reader + heartbeat task
         let write_hb = Arc::clone(&write);
         let closed_hb = Arc::clone(&closed);
         tokio::spawn(async move {
-            let mut seq: Option<u64> = None;
             let mut interval = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(5000)));
             interval.tick().await; // skip immediate first tick
 
@@ -706,6 +868,7 @@ impl GatewaySession {
                         let hb_payload = json!({ "op": 1, "d": seq });
                         let mut w = write_hb.lock().await;
                         if w.send(Message::Text(hb_payload.to_string())).await.is_err() {
+                            closed_hb.store(true, Ordering::Relaxed);
                             break;
                         }
                     }
@@ -723,7 +886,10 @@ impl GatewaySession {
                                     }
                                 }
                             }
-                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Ok(Message::Close(_))) | None => {
+                                closed_hb.store(true, Ordering::Relaxed);
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -788,6 +954,7 @@ mod tests {
             "quests": [
                 {
                     "id": "1234567890",
+                    "traffic_metadata_raw": "raw_xyz",
                     "traffic_metadata_sealed": "sealed_abc",
                     "config": {
                         "application": { "id": "999", "name": "Test Game" },
@@ -821,9 +988,18 @@ mod tests {
         assert_eq!(quests[0].seconds_needed, 900.0);
         assert_eq!(quests[0].seconds_done, 120.0);
         assert!(quests[0].enrolled);
+        assert!(quests[0].enrolled_at_ms.is_some());
         assert!(!quests[0].completed);
         assert!(!quests[0].is_interactive);
+        assert_eq!(quests[0].traffic_metadata_raw.as_deref(), Some("raw_xyz"));
         assert_eq!(quests[0].traffic_metadata_sealed.as_deref(), Some("sealed_abc"));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_rustls_crypto_provider_installs() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]

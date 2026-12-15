@@ -5,9 +5,9 @@ mod session;
 mod updater;
 
 use discord_api::{
-    claim_quest_reward, enroll_quest, fetch_client_build_number, fetch_quests,
-    fetch_win32_exe_name, send_quest_heartbeat, send_video_progress, validate_token, ApiError,
-    DiscordUser, GatewaySession, ParsedQuest,
+    claim_quest_reward, enroll_quest, fetch_any_channel_id, fetch_client_build_number,
+    fetch_quests, fetch_win32_exe_name, send_quest_heartbeat, send_video_progress, validate_token,
+    ApiError, DiscordUser, GatewaySession, ParsedQuest,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -127,7 +127,7 @@ async fn get_build_number(state: &AppState) -> u64 {
     drop(guard);
     // Return modern fallback immediately so startup has 0ms network delay,
     // and sync the latest build number in the background.
-    let fallback = 381234u64;
+    let fallback = discord_api::FALLBACK_BUILD_NUMBER;
     *state.build_number.lock().await = Some(fallback);
     fallback
 }
@@ -778,25 +778,53 @@ async fn accept_quest(
     quest_id: String,
     skip_refresh: Option<bool>,
 ) -> Result<Value, String> {
-    let (token, _user, bn) = ensure_authenticated(&state, false).await?;
+    let (mut token, _user, mut bn) = ensure_authenticated(&state, false).await?;
     let skip_fallback = skip_refresh.unwrap_or(false);
 
-    let sealed = {
+    let (mut raw_meta, mut sealed_meta) = {
         let quests = state.cached_quests.lock().await;
         quests
             .iter()
             .find(|q| q.id == quest_id)
-            .and_then(|q| q.traffic_metadata_sealed.clone())
+            .map(|q| (q.traffic_metadata_raw.clone(), q.traffic_metadata_sealed.clone()))
+            .unwrap_or((None, None))
     };
 
+    if sealed_meta.is_none() && raw_meta.is_none() {
+        if let Ok(fresh) = fetch_quests(&state.http, &token, bn).await {
+            if let Some(found) = fresh.iter().find(|q| q.id == quest_id) {
+                raw_meta = found.traffic_metadata_raw.clone();
+                sealed_meta = found.traffic_metadata_sealed.clone();
+            }
+            *state.cached_quests.lock().await = fresh;
+        }
+    }
+
     let mut hit_rate_limit = false;
+    let mut needs_discord = false;
     let mut last_err = String::new();
     let mut ok = false;
+    let mut enrolled_at_ms: Option<i64> = None;
 
     for _attempt in 0..3 {
-        match enroll_quest(&state.http, &token, bn, &quest_id, sealed.as_deref()).await {
-            Ok(_) => {
+        match enroll_quest(
+            &state.http,
+            &token,
+            bn,
+            &quest_id,
+            raw_meta.as_deref(),
+            sealed_meta.as_deref(),
+        )
+        .await
+        {
+            Ok(val) => {
                 ok = true;
+                enrolled_at_ms = val
+                    .pointer("/user_status/enrolled_at")
+                    .or_else(|| val.get("enrolled_at"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis());
                 break;
             }
             Err(ApiError::RateLimited { retry_after }) => {
@@ -804,13 +832,32 @@ async fn accept_quest(
                 let wait_ms = ((retry_after * 1000.0).ceil() as u64).clamp(1500, 15000);
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
+            Err(ApiError::CaptchaRequired(reason)) => {
+                needs_discord = true;
+                last_err = reason;
+                break;
+            }
             Err(ApiError::Unauthorized) => {
                 if let Ok((new_tok, _, new_bn)) = ensure_authenticated(&state, true).await {
-                    if enroll_quest(&state.http, &new_tok, new_bn, &quest_id, sealed.as_deref())
-                        .await
-                        .is_ok()
+                    token = new_tok;
+                    bn = new_bn;
+                    if let Ok(val) = enroll_quest(
+                        &state.http,
+                        &token,
+                        bn,
+                        &quest_id,
+                        raw_meta.as_deref(),
+                        sealed_meta.as_deref(),
+                    )
+                    .await
                     {
                         ok = true;
+                        enrolled_at_ms = val
+                            .pointer("/user_status/enrolled_at")
+                            .or_else(|| val.get("enrolled_at"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.timestamp_millis());
                         break;
                     }
                 }
@@ -824,22 +871,38 @@ async fn accept_quest(
         }
     }
 
+    if ok {
+        {
+            let mut cached = state.cached_quests.lock().await;
+            if let Some(q) = cached.iter_mut().find(|q| q.id == quest_id) {
+                q.enrolled = true;
+                q.enrolled_at_ms = enrolled_at_ms.or_else(|| Some(chrono::Utc::now().timestamp_millis()));
+            }
+        }
+        *state.last_quests_json.lock().await = String::new();
+        *state.rate_limit_until.lock().await = None;
+    }
+
     let msg = if ok {
         "Quest accepted!".to_string()
     } else if hit_rate_limit {
         "Rate limited by Discord — paused briefly.".to_string()
     } else {
+        needs_discord = true;
         format!("Needs confirmation in Discord ({})", last_err)
     };
 
     if !skip_fallback {
         emit_log(&app, &msg);
-        let _ = refresh_quests(app, state, Some(true)).await;
+        if ok {
+            let _ = refresh_quests(app, state, Some(true)).await;
+        }
     }
 
     Ok(json!({
         "ok": ok,
         "rateLimited": hit_rate_limit,
+        "needsDiscord": needs_discord,
         "message": msg
     }))
 }
@@ -993,10 +1056,42 @@ async fn run_quests(
         return Ok(());
     }
 
-    let (token, user, bn) = ensure_authenticated(&state, false).await?;
-    let all_quests = fetch_quests(&state.http, &token, bn)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (mut token, mut user, mut bn) = ensure_authenticated(&state, false).await?;
+    let all_quests = match fetch_quests(&state.http, &token, bn).await {
+        Ok(q) => {
+            *state.cached_quests.lock().await = q.clone();
+            q
+        }
+        Err(ApiError::Unauthorized) => {
+            let (nt, nu, nbn) = ensure_authenticated(&state, true).await?;
+            token = nt;
+            user = nu;
+            bn = nbn;
+            fetch_quests(&state.http, &token, bn)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Err(ApiError::RateLimited { retry_after }) => {
+            let cached = state.cached_quests.lock().await.clone();
+            if !cached.is_empty() {
+                cached
+            } else {
+                let wait_ms = ((retry_after * 1000.0).ceil() as u64).clamp(1500, 10000);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                fetch_quests(&state.http, &token, bn)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        }
+        Err(e) => {
+            let cached = state.cached_quests.lock().await.clone();
+            if !cached.is_empty() {
+                cached
+            } else {
+                return Err(e.to_string());
+            }
+        }
+    };
 
     let queue: Vec<ParsedQuest> = all_quests
         .into_iter()
@@ -1052,11 +1147,12 @@ async fn run_quests(
             },
         );
 
-        let mut completed_all = true;
+        let mut stopped_by_user = false;
+        let mut last_error: Option<String> = None;
 
         for (idx, mut q) in queue.into_iter().enumerate() {
             if !is_running.load(Ordering::Relaxed) || run_gen.load(Ordering::Relaxed) != my_gen {
-                completed_all = false;
+                stopped_by_user = true;
                 break;
             }
 
@@ -1071,6 +1167,21 @@ async fn run_quests(
                 continue;
             }
 
+            // Lock UI immediately onto this quest card
+            let _ = app_clone.emit(
+                "studio-event",
+                StudioEvent {
+                    kind: "PROGRESS".into(),
+                    quest_id: Some(q.id.clone()),
+                    seconds_done: Some(q.seconds_done),
+                    remaining_count: Some(remaining),
+                    enrolled: Some(q.enrolled),
+                    completed: Some(false),
+                    detail: Some(format!("Starting {}...", q.quest_name)),
+                    ..Default::default()
+                },
+            );
+
             // Auto-enroll if not yet enrolled
             if !q.enrolled {
                 emit_log(&app_clone, format!("Enrolling in {}...", q.quest_name));
@@ -1079,12 +1190,20 @@ async fn run_quests(
                     &token,
                     bn,
                     &q.id,
+                    q.traffic_metadata_raw.as_deref(),
                     q.traffic_metadata_sealed.as_deref(),
                 )
                 .await
                 {
-                    Ok(_) => {
+                    Ok(val) => {
                         q.enrolled = true;
+                        q.enrolled_at_ms = val
+                            .pointer("/user_status/enrolled_at")
+                            .or_else(|| val.get("enrolled_at"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.timestamp_millis())
+                            .or_else(|| Some(chrono::Utc::now().timestamp_millis()));
                     }
                     Err(ApiError::RateLimited { retry_after }) => {
                         let wait_ms = ((retry_after * 1000.0).ceil() as u64).clamp(1500, 15000);
@@ -1093,24 +1212,41 @@ async fn run_quests(
                             format!("Rate limited during enroll — waiting {:.1}s...", retry_after),
                         );
                         if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms).await {
-                            completed_all = false;
+                            stopped_by_user = true;
                             break;
                         }
-                        if enroll_quest(
+                        match enroll_quest(
                             &http,
                             &token,
                             bn,
                             &q.id,
+                            q.traffic_metadata_raw.as_deref(),
                             q.traffic_metadata_sealed.as_deref(),
                         )
                         .await
-                        .is_ok()
                         {
-                            q.enrolled = true;
+                            Ok(val) => {
+                                q.enrolled = true;
+                                q.enrolled_at_ms = val
+                                    .pointer("/user_status/enrolled_at")
+                                    .or_else(|| val.get("enrolled_at"))
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.timestamp_millis())
+                                    .or_else(|| Some(chrono::Utc::now().timestamp_millis()));
+                            }
+                            Err(e) => {
+                                let msg = format!("Enroll failed for {}: {}", q.quest_name, e);
+                                emit_log(&app_clone, &msg);
+                                last_error = Some(msg);
+                                continue;
+                            }
                         }
                     }
                     Err(e) => {
-                        emit_log(&app_clone, format!("Enroll failed for {}: {}", q.quest_name, e));
+                        let msg = format!("Enroll failed for {}: {}", q.quest_name, e);
+                        emit_log(&app_clone, &msg);
+                        last_error = Some(msg);
                         continue;
                     }
                 }
@@ -1131,75 +1267,117 @@ async fn run_quests(
 
                 let mut current = q.seconds_done;
                 let target = q.seconds_needed.max(1.0);
+                let enrolled_at_ms = q
+                    .enrolled_at_ms
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                let speed = 7.0f64;
+                let max_future = 10.0f64;
+                let mut err_streak = 0u32;
 
                 while current < target {
                     if !wait_if_paused(&is_running, &is_paused, &run_gen, my_gen).await {
-                        completed_all = false;
+                        stopped_by_user = true;
                         break;
                     }
 
-                    let next_ts = (current + 7.0).min(target);
-                    match send_video_progress(&http, &token, bn, &q.id, next_ts).await {
-                        Ok(res) => {
-                            current = next_ts;
-                            let server_done = res
-                                .pointer("/completed_at")
-                                .map(|v| !v.is_null())
-                                .unwrap_or(false)
-                                || current >= target;
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let elapsed_sec = ((now_ms - enrolled_at_ms).max(0) as f64) / 1000.0;
+                    let max_allowed = elapsed_sec.floor() + max_future;
+                    let next_base = (current + speed).min(target);
+                    let diff = max_allowed - current;
 
-                            let _ = app_clone.emit(
-                                "studio-event",
-                                StudioEvent {
-                                    kind: "PROGRESS".into(),
-                                    quest_id: Some(q.id.clone()),
-                                    seconds_done: Some(current),
-                                    remaining_count: Some(remaining),
-                                    enrolled: Some(true),
-                                    completed: Some(server_done),
-                                    detail: Some(format!("Watching {}...", q.quest_name)),
-                                    ..Default::default()
-                                },
-                            );
+                    if diff >= speed || (next_base >= target && max_allowed >= target - 1.0) {
+                        let jitter = if next_base < target { 0.25 } else { 0.0 };
+                        let send_ts = (next_base + jitter).min(target);
 
-                            if server_done {
-                                q.completed = true;
-                                break;
+                        match send_video_progress(&http, &token, bn, &q.id, send_ts).await {
+                            Ok(res) => {
+                                err_streak = 0;
+                                let server_prog = res
+                                    .pointer(&format!("/progress/{}/value", q.task_type))
+                                    .and_then(|v| v.as_f64())
+                                    .or_else(|| {
+                                        res.pointer(&format!("/user_status/progress/{}/value", q.task_type))
+                                            .and_then(|v| v.as_f64())
+                                    });
+                                current = server_prog.unwrap_or(next_base).max(current).min(target);
+                                let server_done = res
+                                    .get("completed_at")
+                                    .or_else(|| res.pointer("/user_status/completed_at"))
+                                    .map(|v| !v.is_null())
+                                    .unwrap_or(false)
+                                    || current >= target;
+
+                                let _ = app_clone.emit(
+                                    "studio-event",
+                                    StudioEvent {
+                                        kind: "PROGRESS".into(),
+                                        quest_id: Some(q.id.clone()),
+                                        seconds_done: Some(if server_done { target } else { current }),
+                                        remaining_count: Some(remaining),
+                                        enrolled: Some(true),
+                                        completed: Some(server_done),
+                                        detail: Some(format!(
+                                            "Watching {} ({:.0}s / {:.0}s)...",
+                                            q.quest_name, current, target
+                                        )),
+                                        ..Default::default()
+                                    },
+                                );
+
+                                if server_done {
+                                    q.completed = true;
+                                    break;
+                                }
                             }
-                        }
-                        Err(ApiError::RateLimited { retry_after }) => {
-                            let wait_ms =
-                                ((retry_after * 1000.0).ceil() as u64).clamp(1500, 20000);
-                            emit_log(
-                                &app_clone,
-                                format!("Video API rate limited — resuming in {:.1}s...", retry_after),
-                            );
-                            if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms)
-                                .await
-                            {
-                                completed_all = false;
-                                break;
+                            Err(ApiError::RateLimited { retry_after }) => {
+                                let wait_ms =
+                                    ((retry_after * 1000.0).ceil() as u64).clamp(1500, 20000);
+                                emit_log(
+                                    &app_clone,
+                                    format!("Video API rate limited — resuming in {:.1}s...", retry_after),
+                                );
+                                if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms)
+                                    .await
+                                {
+                                    stopped_by_user = true;
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        Err(e) => {
-                            emit_log(&app_clone, format!("Video progress error: {}", e));
-                            break;
+                            Err(e) => {
+                                err_streak += 1;
+                                let msg = format!("Video progress error ({}/5): {}", err_streak, e);
+                                emit_log(&app_clone, &msg);
+                                if err_streak >= 5 {
+                                    last_error = Some(format!("Video error for {}: {}", q.quest_name, e));
+                                    break;
+                                }
+                                if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 3000)
+                                    .await
+                                {
+                                    stopped_by_user = true;
+                                    break;
+                                }
+                                continue;
+                            }
                         }
                     }
 
-                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 1200).await {
-                        completed_all = false;
+                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 1000).await {
+                        stopped_by_user = true;
                         break;
                     }
                 }
             } else {
                 // Desktop Game / Stream / Activity via Gateway OP 2 + OP 3 + Heartbeat
                 let state_handle = app_clone.state::<AppState>();
-                let gw = match GatewaySession::connect(&token).await {
+                let mut gw = match GatewaySession::connect(&token, bn).await {
                     Ok(session) => Arc::new(session),
                     Err(e) => {
-                        emit_log(&app_clone, format!("Gateway error for {}: {}", q.quest_name, e));
+                        let msg = format!("Gateway error for {}: {}", q.quest_name, e);
+                        emit_log(&app_clone, &msg);
+                        last_error = Some(msg);
                         continue;
                     }
                 };
@@ -1211,6 +1389,12 @@ async fn run_quests(
 
                 let exe_path = if q.task_type == "PLAY_ON_DESKTOP" {
                     Some(fetch_win32_exe_name(&http, &token, bn, &q.app_id, &q.app_name).await)
+                } else {
+                    None
+                };
+
+                let channel_id = if q.task_type == "STREAM_ON_DESKTOP" || q.task_type == "PLAY_ACTIVITY" {
+                    fetch_any_channel_id(&http, &token, bn).await
                 } else {
                     None
                 };
@@ -1232,26 +1416,47 @@ async fn run_quests(
 
                 let mut current = q.seconds_done;
                 let target = q.seconds_needed.max(1.0);
+                let mut include_exe_path = false;
+                let mut err_streak = 0u32;
 
                 while !q.completed {
                     if !wait_if_paused(&is_running, &is_paused, &run_gen, my_gen).await {
-                        completed_all = false;
+                        stopped_by_user = true;
                         break;
                     }
 
+                    if gw.is_closed() {
+                        if let Ok(new_gw) = GatewaySession::connect(&token, bn).await {
+                            let new_arc = Arc::new(new_gw);
+                            let _ = new_arc.set_playing_presence(&q.app_id, &q.app_name).await;
+                            *state_handle.gateway.lock().await = Some(Arc::clone(&new_arc));
+                            gw = new_arc;
+                        }
+                    }
+
                     let is_terminal = current >= target;
+                    let ch = channel_id.as_deref().unwrap_or(&user.id);
                     let payload = match q.task_type.as_str() {
-                        "PLAY_ON_DESKTOP" => json!({
-                            "application_id": q.app_id,
-                            "executable_path": exe_path,
-                            "terminal": is_terminal
-                        }),
+                        "PLAY_ON_DESKTOP" => {
+                            if include_exe_path {
+                                json!({
+                                    "application_id": q.app_id,
+                                    "executable_path": exe_path,
+                                    "terminal": is_terminal
+                                })
+                            } else {
+                                json!({
+                                    "application_id": q.app_id,
+                                    "terminal": is_terminal
+                                })
+                            }
+                        }
                         "STREAM_ON_DESKTOP" => json!({
-                            "stream_key": format!("call:{}:{}", user.id, user.id),
+                            "stream_key": format!("call:{}:{}", ch, user.id),
                             "terminal": is_terminal
                         }),
                         "PLAY_ACTIVITY" => json!({
-                            "stream_key": format!("call:{}:1", user.id),
+                            "stream_key": format!("call:{}:1", ch),
                             "terminal": is_terminal
                         }),
                         _ => json!({ "terminal": is_terminal }),
@@ -1259,15 +1464,32 @@ async fn run_quests(
 
                     match send_quest_heartbeat(&http, &token, bn, &q.id, &payload).await {
                         Ok(res) => {
-                            let server_val = res
+                            err_streak = 0;
+                            let mut server_val = res
                                 .pointer(&format!("/progress/{}/value", q.task_type))
                                 .and_then(|v| v.as_f64())
+                                .or_else(|| {
+                                    res.pointer(&format!("/user_status/progress/{}/value", q.task_type))
+                                        .and_then(|v| v.as_f64())
+                                })
                                 .or_else(|| res.get("stream_progress_seconds").and_then(|v| v.as_f64()))
-                                .unwrap_or_else(|| (current + 25.0).min(target));
+                                .or_else(|| res.pointer("/user_status/stream_progress_seconds").and_then(|v| v.as_f64()));
 
-                            current = server_val.max(current);
+                            if server_val.is_none() {
+                                if let Ok(fresh) = fetch_quests(&http, &token, bn).await {
+                                    if let Some(fq) = fresh.iter().find(|x| x.id == q.id) {
+                                        server_val = Some(fq.seconds_done);
+                                    }
+                                }
+                            }
+
+                            if let Some(sv) = server_val {
+                                current = sv.max(current);
+                            }
+
                             let done = res
                                 .get("completed_at")
+                                .or_else(|| res.pointer("/user_status/completed_at"))
                                 .map(|v| !v.is_null())
                                 .unwrap_or(false)
                                 || current >= target;
@@ -1277,20 +1499,19 @@ async fn run_quests(
                                 StudioEvent {
                                     kind: "PROGRESS".into(),
                                     quest_id: Some(q.id.clone()),
-                                    seconds_done: Some(current),
+                                    seconds_done: Some(if done { target } else { current }),
                                     remaining_count: Some(remaining),
                                     enrolled: Some(true),
                                     completed: Some(done),
                                     detail: Some(format!(
-                                        "Syncing {} via Gateway heartbeat...",
-                                        q.quest_name
+                                        "Playing {} • Server synced: {:.0}s / {:.0}s",
+                                        q.app_name, current, target
                                     )),
                                     ..Default::default()
                                 },
                             );
 
                             if done {
-                                // Send terminal: true once if not already sent
                                 if !is_terminal {
                                     let mut term_payload = payload.clone();
                                     if let Some(obj) = term_payload.as_object_mut() {
@@ -1302,6 +1523,16 @@ async fn run_quests(
                                 break;
                             }
                         }
+                        Err(ApiError::Http { status: 400, ref message })
+                            if q.task_type == "PLAY_ON_DESKTOP" && !include_exe_path =>
+                        {
+                            emit_log(
+                                &app_clone,
+                                format!("Retrying heartbeat with executable_path ({})...", message),
+                            );
+                            include_exe_path = true;
+                            continue;
+                        }
                         Err(ApiError::RateLimited { retry_after }) => {
                             let wait_ms =
                                 ((retry_after * 1000.0).ceil() as u64).clamp(2000, 30000);
@@ -1312,18 +1543,24 @@ async fn run_quests(
                             if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, wait_ms)
                                 .await
                             {
-                                completed_all = false;
+                                stopped_by_user = true;
                                 break;
                             }
                             continue;
                         }
                         Err(e) => {
-                            emit_log(&app_clone, format!("Heartbeat error: {}", e));
+                            err_streak += 1;
+                            let msg = format!("Heartbeat error ({}/4): {}", err_streak, e);
+                            emit_log(&app_clone, &msg);
+                            if err_streak >= 4 {
+                                last_error = Some(format!("Heartbeat rejected for {}: {}", q.quest_name, e));
+                                break;
+                            }
                         }
                     }
 
-                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 25_000).await {
-                        completed_all = false;
+                    if !interruptible_sleep(&is_running, &is_paused, &run_gen, my_gen, 20_000).await {
+                        stopped_by_user = true;
                         break;
                     }
                 }
@@ -1331,7 +1568,7 @@ async fn run_quests(
                 clear_gateway_session(&state_handle).await;
             }
 
-            if !completed_all {
+            if stopped_by_user {
                 break;
             }
 
@@ -1374,18 +1611,22 @@ async fn run_quests(
             let state_handle = app_clone.state::<AppState>();
             clear_gateway_session(&state_handle).await;
 
+            let (state_label, detail) = if stopped_by_user {
+                ("Stopped", "Quest runner stopped.".to_string())
+            } else if let Some(err_msg) = last_error {
+                ("Error", err_msg)
+            } else {
+                ("Completed", "All queued quests finished!".to_string())
+            };
+
             let _ = app_clone.emit(
                 "studio-event",
                 StudioEvent {
                     kind: "STATE".into(),
                     running: Some(false),
-                    state_label: Some(if completed_all { "Completed" } else { "Stopped" }.into()),
+                    state_label: Some(state_label.into()),
                     remaining_count: Some(0),
-                    detail: Some(if completed_all {
-                        "All queued quests finished!".into()
-                    } else {
-                        "Quest runner stopped.".into()
-                    }),
+                    detail: Some(detail),
                     ..Default::default()
                 },
             );
@@ -1403,7 +1644,10 @@ async fn run_quests(
     Ok(())
 }
 
+#[allow(deprecated)]
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let http = reqwest::Client::builder()
         .tcp_nodelay(true)
         .pool_max_idle_per_host(8)
